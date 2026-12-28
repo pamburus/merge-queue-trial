@@ -161,8 +161,13 @@ query($owner: String!, $name: String!, $status: String!, $endCursor: String) {
         headRepository { id }
         autoMergeRequest { enabledAt enabledBy { __typename login } }
         labels(first: 100) { nodes { name } }
-        commits(last: 1) {
-          nodes { commit { status { context(name: $status) { description createdAt } } } }
+        commits(last: 20) {
+          nodes {
+            commit {
+              committedDate parents { totalCount }
+              status { context(name: $status) { description createdAt } }
+            }
+          }
         }
       }
     }
@@ -255,6 +260,8 @@ class PullRequest:
     draft: bool = False
     enabled: datetime | None = None
     """When auto-merge was enabled, or None when it is not."""
+    changed: datetime = LONG_AGO
+    """When its last commit was made that is no merge. The author can choose it, so it decides only on the order."""
     enabled_by: str = ""
     enabled_by_bot: bool = False
     labels: frozenset[str] = frozenset()
@@ -608,8 +615,10 @@ def parse(node: dict[str, Any]) -> PullRequest:
     """Read a pull request from the response of GitHub."""
     # A pull request whose commits have reached the target by another way has none left.
     commits = node["commits"]["nodes"]
-    status = commits and (commits[0]["commit"]["status"] or {}).get("context")
+    status = commits and (commits[-1]["commit"]["status"] or {}).get("context")
     step = noted_step(status["description"], node["number"], node["baseRefName"]) if status else None
+    # The merges that bring the branch up to date, by the queue or by a person, do not cost a pull request its place.
+    changes = [entry["commit"] for entry in commits if entry["commit"]["parents"]["totalCount"] == 1]
     request, author = node["autoMergeRequest"], node["author"] or {}
     enabler = (request and request["enabledBy"]) or {}
     return PullRequest(
@@ -622,6 +631,7 @@ def parse(node: dict[str, Any]) -> PullRequest:
         unreviewed=author.get("__typename") == "Bot" and author["login"] in UNREVIEWED,
         draft=node["isDraft"],
         enabled=datetime.fromisoformat(request["enabledAt"]) if request else None,
+        changed=datetime.fromisoformat(changes[-1]["committedDate"]) if changes else LONG_AGO,
         enabled_by=enabler.get("login", ""),
         enabled_by_bot=enabler.get("__typename") == "Bot",
         labels=frozenset(label["name"] for label in node["labels"]["nodes"]),
@@ -1170,7 +1180,7 @@ def advance(repository: Repository, branches: list[str], *, dry_run: bool, now: 
             result &= FAILED
             continue
         ready = [pr for pr in queue if pr.head not in shared]
-        ready.sort(key=lambda pr: (not pr.forward, pr.enabled or now, pr.number))
+        ready.sort(key=lambda pr: (not pr.forward, max(pr.enabled or now, pr.changed), pr.number))
         result &= advance_queue(repository, ready, required, dry_run=dry_run, now=now)
     return result
 
