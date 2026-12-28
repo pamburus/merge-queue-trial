@@ -77,3 +77,23 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - run: trial/check.sh "Test / Nix"
+      - name: Tell whether the token is there
+        env:
+          TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: echo "TOKEN ${TOKEN:+IS THERE}${TOKEN:-is missing}" | sed 's/THERE.*/THERE/'
+
+  # Only this job may upload to the cache. It is apart from the tests, so that the code of a pull request never runs next to
+  # the token, and its environment admits only the release lines.
+  cache-nix:
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/queue/')
+    name: Cache / Nix
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    environment:
+      name: cachix
+      deployment: false
+    steps:
+      - name: Tell whether the token is there
+        env:
+          TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: echo "TOKEN ${TOKEN:+IS THERE}${TOKEN:-is missing}" | sed 's/THERE.*/THERE/'
