@@ -146,6 +146,10 @@ SENSITIVE = {
         *("greptile.json", ".envrc", ".vscode/*", ".gitattributes", "*/.gitattributes"),
     ),
 }
+REOPENED = (
+    "🔒 **Opened again:** only somebody with write access can resolve this warning. "
+    "A maintainer has to check this change first."
+)
 SENSITIVE_LABEL = "external: sensitive changes"
 # Marks the review with the warnings, which only counts from the app of the queue.
 WARNING_MARK = "<!-- merge queue: sensitive files -->"
@@ -159,7 +163,7 @@ UPDATED_NOTE = "Other checks are still running. This list is updated when they f
 UPDATE_ADVICE = "Merge the target branch into the branch of this pull request, solve the problem there, and push."
 
 # How long the checks may take before the pull request gives up its place, and a review before a person is told.
-STEP_LIMIT = timedelta(hours=3)
+STEP_LIMIT = timedelta(minutes=40)
 # How long the checks may take to start before the other pull requests go on.
 START_LIMIT = timedelta(minutes=10)
 # How long a newer run may take to replace a cancelled check.
@@ -232,7 +236,11 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
       reviews(last: 100) { nodes { id state body author { __typename login } commit { oid } } }
       reviewThreads(first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { id isResolved resolvedBy { login } comments(first: 1) { nodes { pullRequestReview { id } } } }
+        nodes {
+          id isResolved resolvedBy { login }
+          comments(first: 1) { nodes { pullRequestReview { id } } }
+          replies: comments(last: 100) { nodes { body author { __typename login } } }
+        }
       }
     }
   }
@@ -258,6 +266,11 @@ mutation($id: ID!) {
 """
 DELETE_WARNING = """
 mutation($id: ID!) { deletePullRequestReview(input: { pullRequestReviewId: $id }) { pullRequestReview { id } } }
+"""
+REPLY = """
+mutation($id: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $id, body: $body }) { comment { id } }
+}
 """
 RESOLVE = "mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id } } }"
 UNRESOLVE = "mutation($id: ID!) { unresolveReviewThread(input: { threadId: $id }) { thread { id } } }"
@@ -514,10 +527,10 @@ def approves(reviews: Iterable[dict[str, Any]], head: str) -> bool:
     return any(review["state"] == "APPROVED" and (review["commit"] or {}).get("oid") == head for review in found)
 
 
-def is_warning(review: dict[str, Any]) -> bool:
-    """Tell whether a review is one of the queue with warnings about sensitive files."""
-    author = review["author"] or {}
-    return (author.get("__typename"), author.get("login")) == ("Bot", APP) and WARNING_MARK in review["body"]
+def is_own(entry: dict[str, Any], mark: str) -> bool:
+    """Tell whether a review or a comment is from the app of the queue and has a mark."""
+    author = entry["author"] or {}
+    return (author.get("__typename"), author.get("login")) == ("Bot", APP) and mark in entry["body"]
 
 
 def sensitive(paths: Iterable[str]) -> dict[str, list[str]]:
@@ -1080,7 +1093,7 @@ class GitHub:
         heads = {
             review["id"]: (review["commit"] or {}).get("oid")
             for review in found["reviews"]["nodes"]
-            if review["state"] != "PENDING" and is_warning(review)
+            if review["state"] != "PENDING" and is_own(review, WARNING_MARK)
         }
         own = [
             (heads[comment["pullRequestReview"]["id"]], thread)
@@ -1119,10 +1132,16 @@ class GitHub:
             self.post_warnings(pr, kinds, len(paths) - sum(map(len, kinds.values())), found)
         for thread in current or ():
             if thread["isResolved"] and not self.settled(thread):
-                self.mutate(UNRESOLVE, env=lander(), id=thread["id"])
+                self.reopen(thread)
         for thread in others:
             if not thread["isResolved"]:
                 self.mutate(RESOLVE, env=lander(), id=thread["id"])
+
+    def reopen(self, thread: dict[str, Any]) -> None:
+        """Open a warning again that somebody without write access has resolved, and say why the first time."""
+        self.mutate(UNRESOLVE, env=lander(), id=thread["id"])
+        if not any(is_own(reply, REOPENED) for reply in thread["replies"]["nodes"]):
+            self.mutate(REPLY, id=thread["id"], body=REOPENED)
 
     def post_warnings(self, pr: PullRequest, kinds: dict[str, list[str]], others: int, found: dict[str, Any]) -> None:
         """Post the warnings about the head of a fork. They appear all at once, so none is missing in a review."""
