@@ -136,14 +136,18 @@ SENSITIVE = {
         *("justfile", "Makefile", ".markdownlint*", "cliff.toml"),
     ),
     "🔨 Run by the build": (
-        *("build.rs", "*/build.rs", ".build/*", ".cargo/*", "rust-toolchain*", "Cross.toml", "*.nix", "flake.lock"),
+        *("build.rs", "*/build.rs", ".build/*", ".cargo/*", "*/.cargo/*", "rust-toolchain*", "Cross.toml"),
+        *("*.nix", "flake.lock"),
     ),
     "📦 Dependencies": (
         *("Cargo.toml", "*/Cargo.toml", "Cargo.lock", "*/Cargo.lock", "pyproject.toml", "*requirements*.txt"),
-        "uv.lock",
+        *("uv.lock", ".gitmodules", "extra"),
     ),
     "🤖 Read by AI agents, or run on the computer of a maintainer": (
-        *("AGENTS.md", "*/AGENTS.md", "CLAUDE.md", "*/CLAUDE.md", ".agents/*", ".claude/*", ".specify/*"),
+        # AGENTS.md tells the agents to follow the contribution guide and the guidelines.
+        *("AGENTS*.md", "*/AGENTS*.md", "CLAUDE*.md", "*/CLAUDE*.md", "GEMINI.md"),
+        *("CONTRIBUTING.md", "docs/guidelines/*"),
+        *(".agents/*", ".claude/*", "*/.claude/*", ".codex/*", ".cursor/*", ".specify/*", ".mcp.json", "*/.mcp.json"),
         *("greptile.json", ".envrc", ".vscode/*", ".gitattributes", "*/.gitattributes"),
     ),
 }
@@ -151,13 +155,14 @@ REOPENED = (
     "🔒 **Opened again:** only somebody with write access can resolve this warning. "
     "A maintainer has to check this change first."
 )
+REFUSED = "This is about another file than this one: GitHub accepts no conversation on it because of its name."
 SENSITIVE_LABEL = "external: sensitive changes"
-# Marks the review with the warnings, which only counts from the app of the queue.
-WARNING_MARK = "<!-- merge queue: sensitive files -->"
+# Marks the review with the warnings, which only counts from the app of the queue. They depend on the target as well.
+WARNING_MARK = "<!-- merge queue: sensitive files into {} -->"
 # With more files than this, the files of a kind share a conversation.
 WARNINGS = 10
 LISTED_FILES = 20
-PLAIN_PATH = re.compile(r"[\w./+-]+", re.ASCII)
+PLAIN_PATH = re.compile(r"[\w./+-]{1,200}", re.ASCII)
 FORK_ADVICE = "Bring the branch up to date, with a new version if the change needs one, or ask the author to."
 BACK = "Enable auto-merge again, which puts this pull request back into the queue."
 UPDATED_NOTE = "Other checks are still running. This list is updated when they finish."
@@ -208,7 +213,7 @@ query($owner: String!, $name: String!, $status: String!, $endCursor: String) {
     pullRequests(states: OPEN, first: 50, after: $endCursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number isDraft author { __typename login } baseRefName headRefName headRefOid isCrossRepository
+        number isDraft createdAt author { __typename login } baseRefName headRefName headRefOid isCrossRepository
         headRepository { id }
         autoMergeRequest { enabledAt enabledBy { __typename login } }
         labels(first: 100) { nodes { name } }
@@ -291,13 +296,14 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       timelineItems(
-        itemTypes: [LABELED_EVENT, UNLABELED_EVENT], first: 100, after: $endCursor
+        itemTypes: [LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT], first: 100, after: $endCursor
       ) {
         pageInfo { hasNextPage endCursor }
         nodes {
           __typename
           ... on LabeledEvent { createdAt label { name } actor { __typename login } }
           ... on UnlabeledEvent { createdAt label { name } actor { __typename login } }
+          ... on HeadRefForcePushedEvent { createdAt }
         }
       }
     }
@@ -353,6 +359,7 @@ class PullRequest:
     remade: bool = False
     """Whether it is a forward merge that the workflow makes again whenever one of its branches moves."""
     draft: bool = False
+    opened: datetime = LONG_AGO
     enabled: datetime | None = None
     """When auto-merge was enabled, or None when it is not."""
     changed: datetime = LONG_AGO
@@ -370,7 +377,11 @@ class PullRequest:
     approved: bool = False
     """Whether somebody with write access has approved this head after its workflows, and nobody objects."""
     allowed: datetime = NEVER
-    """When the check that needs the approval of a maintainer first passed on the head. Later runs do not matter."""
+    """When the check that needs the approval of a maintainer first ran for this push of the head.
+
+    The commit can have been in another pull request before, or here before a force push, where a maintainer has let it
+    run. If somebody runs the same check again, GitHub tells only about the new attempt.
+    """
     warned: bool = True
     """Whether the warnings about the sensitive files that this head of a fork changes are there."""
 
@@ -544,23 +555,29 @@ def is_own(entry: dict[str, Any], mark: str) -> bool:
 
 
 def sensitive(paths: Iterable[str]) -> dict[str, list[str]]:
-    """Return the sensitive ones of some files by their kind."""
+    """Return the sensitive ones of some files by their kind.
+
+    The case does not matter, as on most computers with macOS or Windows.
+    """
+    lower = {kind: [pattern.lower() for pattern in patterns] for kind, patterns in SENSITIVE.items()}
     found: dict[str, list[str]] = {kind: [] for kind in SENSITIVE}
     for path in sorted(paths):
-        kind = next((kind for kind, patterns in SENSITIVE.items() if matches(path, patterns)), None)
+        kind = next((kind for kind, patterns in lower.items() if matches(path.lower(), patterns)), None)
         if kind:
             found[kind].append(path)
     return {kind: files for kind, files in found.items() if files}
 
 
-def warnings_in(conversations: Iterable[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
-    """Return those of the conversations that are warnings of the queue, each with the head that it is about."""
+def warnings_in(conversations: Iterable[dict[str, Any]], pr: PullRequest) -> list[tuple[bool, dict[str, Any]]]:
+    """Return the conversations that are warnings of the queue, and whether they are about this head and target."""
+    own, current = WARNING_MARK.partition("{}")[0], WARNING_MARK.format(pr.target)
     found = []
     for thread in conversations:
         for comment in thread["comments"]["nodes"]:
             review = comment["pullRequestReview"]
-            if review and review["state"] != "PENDING" and is_own(review, WARNING_MARK):
-                found.append(((review["commit"] or {}).get("oid", ""), thread))
+            if review and review["state"] != "PENDING" and is_own(review, own):
+                same = (review["commit"] or {}).get("oid") == pr.head and current in review["body"]
+                found.append((same, thread))
     return found
 
 
@@ -586,12 +603,12 @@ def warnings(kinds: dict[str, list[str]], files: str) -> list[tuple[str, str]]:
     return [(paths[0], f"⚠️ **{kind}.** {text}\n\n{listed(paths, files)}") for kind, paths in kinds.items()]
 
 
-def warning_summary(kinds: dict[str, list[str]], head: str, others: int, files: str) -> str:
+def warning_summary(kinds: dict[str, list[str]], pr: PullRequest, others: int, files: str) -> str:
     """Return the text of the review that has the warnings."""
     rule = "Only somebody with write access can resolve them: the queue opens them again otherwise."
     parts = [
         "> [!WARNING]\n> **This external pull request changes sensitive files**",
-        f"Look at them before you approve anything. Commit: {head}",
+        f"Look at them before you approve anything. Commit: {pr.head}",
         *(f"**{kind}**\n{listed(paths, files)}" for kind, paths in kinds.items()),
         f"Each warning is a conversation in [Files changed]({files}). {rule}",
     ]
@@ -599,7 +616,7 @@ def warning_summary(kinds: dict[str, list[str]], head: str, others: int, files: 
         parts.append(
             f"Other changed files: {others}. They can do harm too, because the checks build the program and run it."
         )
-    return "\n\n".join([*parts, WARNING_MARK])
+    return "\n\n".join([*parts, WARNING_MARK.format(pr.target)])
 
 
 def with_history(pr: PullRequest, statuses: Iterable[dict[str, Any]]) -> PullRequest:
@@ -651,8 +668,7 @@ def approval_step(pr: PullRequest, now: datetime) -> Step | None:
         check = pr.checks.get(APPROVED)
         if check and check.conclusion == "CANCELLED" and now - check.ended > CANCELLED_LIMIT:
             return cancelled_step(pr, [APPROVED])
-        waiting = Step(Kind.PARK, "a maintainer has to approve the workflows of this commit, or they still run")
-        return failure_step(pr, frozenset({APPROVED}), now) or waiting
+        return Step(Kind.PARK, "a maintainer has to approve the workflows of this commit, or they still run")
     if not pr.warned:
         return Step(Kind.PARK, "the warnings about its sensitive files are missing, which the next run adds")
     if pr.approved:
@@ -847,6 +863,14 @@ def rival_step(pr: PullRequest, prs: Iterable[PullRequest], repository: Reposito
     return None
 
 
+def commit_date(text: str) -> datetime:
+    """Read the date of a commit. Its author chooses it, so it can be one that Python does not know."""
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return NEVER
+
+
 def parse(node: dict[str, Any]) -> PullRequest:
     """Read a pull request from the response of GitHub."""
     # A pull request whose commits have reached the target by another way has none left.
@@ -866,8 +890,9 @@ def parse(node: dict[str, Any]) -> PullRequest:
         fork=node["isCrossRepository"],
         unreviewed=author.get("__typename") == "Bot" and author["login"] in UNREVIEWED,
         draft=node["isDraft"],
+        opened=datetime.fromisoformat(node["createdAt"]),
         enabled=datetime.fromisoformat(request["enabledAt"]) if request else None,
-        changed=datetime.fromisoformat(changes[-1]["committedDate"]) if changes else LONG_AGO,
+        changed=commit_date(changes[-1]["committedDate"]) if changes else LONG_AGO,
         enabled_by=enabler.get("login", ""),
         enabled_by_bot=enabler.get("__typename") == "Bot",
         labels=frozenset(label["name"] for label in node["labels"]["nodes"]),
@@ -1063,7 +1088,7 @@ class GitHub:
         return [comment for comment in found if (comment["user"] or {}).get("login") == f"{APP}[bot]"]
 
     def timeline(self, pr: PullRequest) -> list[dict[str, Any]]:
-        """Return when labels were added to a pull request or removed."""
+        """Return when labels were added to a pull request or removed, and when its branch was pushed by force."""
         pages = self.query(LABELED, "-F", f"number={pr.number}")
         return [event for page in pages for event in page["pullRequest"]["timelineItems"]["nodes"]]
 
@@ -1071,10 +1096,9 @@ class GitHub:
         """Return a pull request with its checks, and its timeline, which is empty when nothing depends on it."""
         runs, statuses = self.check_runs(pr.head), self.statuses(pr)
         checks = latest([*runs, *self.checks_from(statuses)])
-        passed = [run for run in runs if (run["name"], run["app"]["id"]) == APPROVED and run["conclusion"] == "success"]
-        allowed = min((datetime.fromisoformat(run["started_at"]) for run in passed), default=NEVER)
-        needed = GATE in checks or SKIP_LABEL in pr.labels
+        needed = pr.fork or GATE in checks or SKIP_LABEL in pr.labels
         timeline = self.timeline(pr) if needed else []
+        allowed = self.allowed(pr, runs, timeline) if pr.fork else NEVER
         times = [datetime.fromisoformat(event["createdAt"]) for event in labels_of(timeline, ACCEPTANCE_LABEL)]
         if GATE in checks and times and checks[GATE].started < max(times):
             # The gate runs again because of its label. Until then, it counts as one that runs since the change. If it
@@ -1084,6 +1108,30 @@ class GitHub:
             conclusion = "" if due or not checks[GATE].conclusion else "CANCELLED"
             checks[GATE] = replace(checks[GATE], conclusion=conclusion, started=max(times), ended=max(times))
         return replace(with_history(pr, statuses), checks=checks, allowed=allowed), timeline
+
+    def allowed(self, pr: PullRequest, runs: list[dict[str, Any]], timeline: list[dict[str, Any]]) -> datetime:
+        """Return when the check that needs the approval of a maintainer first ran for this push of a fork."""
+        # GitHub lists the check runs of a commit whatever pull request they come from. Only the workflow run tells the
+        # branch. Going back to an earlier commit of the same branch takes a force push.
+        suites = {
+            run["check_suite_id"]
+            for page in self.pages(f"actions/runs?event=pull_request&head_sha={pr.head}&per_page=100")
+            for run in page["workflow_runs"]
+            if run["head_branch"] == pr.branch
+            and (run["head_repository"] or {}).get("node_id") == pr.repository
+            and datetime.fromisoformat(run["created_at"]) >= pr.opened
+        }
+        pushes = [event for event in timeline if event["__typename"] == "HeadRefForcePushedEvent"]
+        pushed = max((datetime.fromisoformat(event["createdAt"]) for event in pushes), default=LONG_AGO)
+        # A check that has failed has run as well.
+        ran = [
+            datetime.fromisoformat(run["started_at"])
+            for run in runs
+            if (run["name"], run["app"]["id"]) == APPROVED
+            and run["conclusion"] in {"success", "failure"}
+            and run["check_suite"]["id"] in suites
+        ]
+        return min((time for time in ran if time > pushed), default=NEVER)
 
     def details(self, pr: PullRequest, now: datetime) -> PullRequest:
         """Return a pull request with its checks and review threads."""
@@ -1097,7 +1145,7 @@ class GitHub:
         )
         if not pr.fork:
             return pr
-        current = [thread for head, thread in warnings_in(threads) if head == pr.head]
+        current = [thread for same, thread in warnings_in(threads, pr) if same]
         return replace(
             pr,
             # GitHub gives the last approval or objection of each person who may write to the repository.
@@ -1126,7 +1174,9 @@ class GitHub:
 
     def changes(self, pr: PullRequest) -> dict[str, str]:
         """Return the files that a pull request changes."""
-        return changed_files(checked_git("merge-base", self.fetch(pr), pr.head).strip(), pr.head)
+        base = checked_git("merge-base", self.fetch(pr), pr.head, statuses=(0, 1)).strip()
+        # Without a common history, GitHub shows no changes and refuses to merge them.
+        return changed_files(base, pr.head) if base else {}
 
     def warn_about(self, pr: PullRequest) -> None:
         """Bring the warnings about the sensitive files of a fork up to date."""
@@ -1135,15 +1185,15 @@ class GitHub:
         if not kinds and SENSITIVE_LABEL not in pr.labels:
             return
         found = self.reviews(pr)
-        posted = warnings_in(found["reviewThreads"]["nodes"])
+        posted = warnings_in(found["reviewThreads"]["nodes"], pr)
         if kinds and SENSITIVE_LABEL not in pr.labels:
             self.add_label(pr, SENSITIVE_LABEL)
-        if kinds and all(head != pr.head for head, _ in posted):
+        if kinds and not any(same for same, _ in posted):
             self.post_warnings(pr, kinds, len(paths) - sum(map(len, kinds.values())), found)
-        for head, thread in posted:
-            if head != pr.head and not thread["isResolved"]:
+        for same, thread in posted:
+            if not same and not thread["isResolved"]:
                 self.mutate(RESOLVE, env=lander(), id=thread["id"])
-            elif head == pr.head and thread["isResolved"] and not self.settled(thread):
+            elif same and thread["isResolved"] and not self.settled(thread):
                 self.reopen(thread)
         # The label goes last, because without it, no later run looks for old warnings.
         if not kinds:
@@ -1151,9 +1201,10 @@ class GitHub:
 
     def reopen(self, thread: dict[str, Any]) -> None:
         """Open a warning again that somebody without write access has resolved, and say why the first time."""
-        self.mutate(UNRESOLVE, env=lander(), id=thread["id"])
+        # The reply comes first, because a later run does not look at an open one again.
         if not any(is_own(reply, REOPENED) for reply in thread["replies"]["nodes"]):
             self.mutate(REPLY, id=thread["id"], body=REOPENED)
+        self.mutate(UNRESOLVE, env=lander(), id=thread["id"])
 
     def post_warnings(self, pr: PullRequest, kinds: dict[str, list[str]], others: int, found: dict[str, Any]) -> None:
         """Post the warnings about the head of a fork. They appear all at once, so none is missing in a review."""
@@ -1161,12 +1212,24 @@ class GitHub:
         for review in found["reviews"]["nodes"]:
             self.mutate(DELETE_WARNING, id=review["id"])
         files = f"https://github.com/{self.repo}/pull/{pr.number}/files"
-        body = warning_summary(kinds, pr.head, others, files)
+        body = warning_summary(kinds, pr, others, files)
         started = self.mutate(START_WARNING, pr=found["id"], head=pr.head, body=body)
         review_id = started["addPullRequestReview"]["pullRequestReview"]["id"]
+        accepted: list[tuple[str, str]] = []
+        refused: list[tuple[str, str]] = []
         for path, text in warnings(kinds, files):
-            self.mutate(ADD_WARNING, id=review_id, path=path, body=text)
+            (accepted if self.add_warning(review_id, path, text) else refused).append((path, text))
+        # The author chooses the names, and one that GitHub does not take must not keep the other warnings away.
+        for _, text in refused:
+            if not accepted or not self.add_warning(review_id, accepted[0][0], f"{text}\n\n{REFUSED}"):
+                msg = "GitHub accepts no conversation on the sensitive files"
+                raise QueueError(msg)
         self.mutate(SUBMIT_WARNING, id=review_id)
+
+    def add_warning(self, review_id: str, path: str, text: str) -> bool:
+        """Add a conversation on a file, and tell whether GitHub has done so, because it reports no error."""
+        added = self.mutate(ADD_WARNING, id=review_id, path=path, body=text)
+        return added["addPullRequestReviewThread"]["thread"] is not None
 
     @staticmethod
     def mutate(query: str, *, env: dict[str, str] | None = None, **variables: str) -> dict[str, Any]:
