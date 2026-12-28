@@ -106,6 +106,9 @@ ACCEPTED = "Checked and reviewed"
 LEFT = "Left the queue, see the comment"
 # Begins the comment about it.
 LEFT_COMMENT = "This pull request left the merge queue"
+# A check that runs with each pull request, and so for one of an outsider only after a maintainer has approved its
+# workflows. GitHub asks for that again after each push.
+APPROVED: Key = ("PR / Policy", 15368)
 FORK_ADVICE = "Bring the branch up to date, with a new version if the change needs one, or ask the author to."
 UPDATE_ADVICE = "Merge the target branch into the branch of this pull request, solve the problem there, and push."
 
@@ -158,8 +161,13 @@ query($owner: String!, $name: String!, $status: String!, $endCursor: String) {
         headRepository { id }
         autoMergeRequest { enabledAt enabledBy { __typename login } }
         labels(first: 100) { nodes { name } }
-        commits(last: 1) {
-          nodes { commit { status { context(name: $status) { description createdAt } } } }
+        commits(last: 20) {
+          nodes {
+            commit {
+              committedDate parents { totalCount }
+              status { context(name: $status) { description createdAt } }
+            }
+          }
         }
       }
     }
@@ -252,6 +260,8 @@ class PullRequest:
     draft: bool = False
     enabled: datetime | None = None
     """When auto-merge was enabled, or None when it is not."""
+    changed: datetime = LONG_AGO
+    """When its last commit was made that is no merge. The author can choose it, so it decides only on the order."""
     enabled_by: str = ""
     enabled_by_bot: bool = False
     labels: frozenset[str] = frozenset()
@@ -490,6 +500,10 @@ def unfinished(pr: PullRequest, required: frozenset[Key]) -> list[Key]:
 def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Step | None:
     """Return the step that gets the required checks done, or None when all but the review have run and passed."""
     if not pr.step or pr.status is None:
+        # The checks of the queue can reach the secrets of the repository. Auto-merge alone does not show that somebody has
+        # looked at this commit, because it can stay enabled when an outsider pushes.
+        if pr.fork and (APPROVED not in pr.checks or pr.checks[APPROVED].conclusion != "SUCCESS"):
+            return Step(Kind.PARK, "a maintainer has to approve the workflows of this commit, or they still run")
         return Step(Kind.START_CHECKS, "it is up to date")
     if not (waiting := unfinished(pr, required)):
         return None
@@ -601,8 +615,10 @@ def parse(node: dict[str, Any]) -> PullRequest:
     """Read a pull request from the response of GitHub."""
     # A pull request whose commits have reached the target by another way has none left.
     commits = node["commits"]["nodes"]
-    status = commits and (commits[0]["commit"]["status"] or {}).get("context")
+    status = commits and (commits[-1]["commit"]["status"] or {}).get("context")
     step = noted_step(status["description"], node["number"], node["baseRefName"]) if status else None
+    # The merges that bring the branch up to date, by the queue or by a person, do not cost a pull request its place.
+    changes = [entry["commit"] for entry in commits if entry["commit"]["parents"]["totalCount"] == 1]
     request, author = node["autoMergeRequest"], node["author"] or {}
     enabler = (request and request["enabledBy"]) or {}
     return PullRequest(
@@ -615,6 +631,7 @@ def parse(node: dict[str, Any]) -> PullRequest:
         unreviewed=author.get("__typename") == "Bot" and author["login"] in UNREVIEWED,
         draft=node["isDraft"],
         enabled=datetime.fromisoformat(request["enabledAt"]) if request else None,
+        changed=datetime.fromisoformat(changes[-1]["committedDate"]) if changes else LONG_AGO,
         enabled_by=enabler.get("login", ""),
         enabled_by_bot=enabler.get("__typename") == "Bot",
         labels=frozenset(label["name"] for label in node["labels"]["nodes"]),
@@ -978,9 +995,8 @@ class GitHub:
     def start_branch(pr: PullRequest) -> None:
         """Push the head to the branch of the queue, which starts the checks. The results count for the commit.
 
-        The checks can reach the secrets of the repository, also with the code of a fork. Only people with write access
-        can enable auto-merge, and that lets the same code run on the target branch. GitHub disables it when someone
-        without write access pushes, and only the head that was found with it enabled is pushed here.
+        The checks can reach the secrets of the repository, also with the code of a fork. This starts them only for a
+        commit that a maintainer has let the other checks run for, and whose pull request still has auto-merge enabled.
         """
         ref = f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}"
         # GitHub reports no push when the branch has the commit already.
@@ -1164,7 +1180,7 @@ def advance(repository: Repository, branches: list[str], *, dry_run: bool, now: 
             result &= FAILED
             continue
         ready = [pr for pr in queue if pr.head not in shared]
-        ready.sort(key=lambda pr: (not pr.forward, pr.enabled or now, pr.number))
+        ready.sort(key=lambda pr: (not pr.forward, max(pr.enabled or now, pr.changed), pr.number))
         result &= advance_queue(repository, ready, required, dry_run=dry_run, now=now)
     return result
 
