@@ -936,13 +936,20 @@ class GitHub:
             checked_git("push", "--quiet", "origin", f":{ref}")
         checked_git("push", "--quiet", "--force", "origin", f"{pr.head}:{ref}")
 
-    @staticmethod
-    def clean(prs: Iterable[PullRequest]) -> None:
-        """Delete the branches of the queue whose pull request is no longer in it, or has another head."""
+    def runs(self, head: str) -> bool:
+        """Tell whether a check of a commit still runs."""
+        pages = self.pages(f"commits/{head}/check-runs?per_page=100")
+        return any(run["status"] != "completed" for page in pages for run in page["check_runs"])
+
+    def clean(self, prs: Iterable[PullRequest]) -> None:
+        """Delete the branches of the queue whose pull request is no longer in it, or has another head.
+
+        A branch stays while its checks run, because some of them, such as CodeQL, fail without it.
+        """
         wanted = {(f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}", pr.head) for pr in prs if pr.queued}
         for line in checked_git("ls-remote", "origin", f"refs/heads/{BRANCHES}/*").splitlines():
             head, ref = line.split("\t")
-            if (ref, head) not in wanted:
+            if (ref, head) not in wanted and not self.runs(head):
                 print(f"deleting {ref}")
                 checked_git("push", "--quiet", f"--force-with-lease={ref}:{head}", "origin", f":{ref}")
 

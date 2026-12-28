@@ -163,8 +163,8 @@ jobs:
             echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
           elif [[ "$QUEUED" == true ]]; then
             target="${GITHUB_REF#refs/heads/queue/}"
-            git fetch --quiet --no-tags --depth=1 origin "refs/heads/${target%/*}"
-            echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+            git fetch --quiet --no-tags --unshallow origin "$GITHUB_REF" "+refs/heads/${target%/*}:refs/remotes/origin/base"
+            echo "sha=$(git merge-base HEAD refs/remotes/origin/base)" >> "$GITHUB_OUTPUT"
           else
             mkdir -p target/perf-gate
             cp target/release/hl "target/perf-gate/hl-$GITHUB_SHA"
