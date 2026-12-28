@@ -153,6 +153,11 @@ jobs:
           head=$(jq -r .head.sha <<< "$pull")
           head_repo=$(jq -r .head.repo.full_name <<< "$pull")
           head_branch=$(jq -r .head.ref <<< "$pull")
+          # The merge queue checks the commit on a branch of its own, so there only the commit has to match.
+          if [[ "$HEAD_REPO" == "$REPO" && "$HEAD_BRANCH" == queue/* ]]; then
+            head_repo=$HEAD_REPO
+            head_branch=$HEAD_BRANCH
+          fi
           if [[ "$head" != "$HEAD_SHA" || "$head_repo" != "$HEAD_REPO" || "$head_branch" != "$HEAD_BRANCH" ]]; then
             echo "The head of pull request $pr no longer matches the run, so the report is not posted."
             exit 0
