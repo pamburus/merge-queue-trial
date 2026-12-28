@@ -141,7 +141,7 @@ def next_steps(
     return steps
 
 
-WARNING_CALLS = ("START_WARNING", "ADD_WARNING", "SUBMIT_WARNING", "DELETE_WARNING", "RESOLVE", "UNRESOLVE")
+WARNING_CALLS = ("START_WARNING", "ADD_WARNING", "SUBMIT_WARNING", "DELETE_WARNING", "RESOLVE", "UNRESOLVE", "REPLY")
 
 
 def warning(head: str, **changes: Any) -> dict[str, Any]:  # noqa: ANN401 - as in the response of GitHub
@@ -151,10 +151,11 @@ def warning(head: str, **changes: Any) -> dict[str, Any]:  # noqa: ANN401 - as i
     return {"id": "R1", "state": "COMMENTED", "body": body, "author": author, "commit": {"oid": head}} | changes
 
 
-def thread(name: str, *, by: str | None = None, review: str = "R1") -> dict[str, Any]:
+def thread(name: str, *, by: str | None = None, review: str = "R1", replies: tuple[Any, ...] = ()) -> dict[str, Any]:
     """Return a conversation of a review, and maybe who has resolved it."""
     comments = {"nodes": [{"pullRequestReview": {"id": review}}]}
-    return {"id": name, "isResolved": bool(by), "resolvedBy": by and {"login": by}, "comments": comments}
+    resolved = {"isResolved": bool(by), "resolvedBy": by and {"login": by}}
+    return {"id": name, "comments": comments, "replies": {"nodes": list(replies)}} | resolved
 
 
 def queue_view(github: Any, pr: Any) -> str:  # noqa: ANN401 - the classes are from the script
@@ -1825,13 +1826,18 @@ class UpdateTest(TestCase):
         for by, expected in (
             (None, ["warned=True open=True"]),
             ("owner", ["warned=True open=False"]),
-            ("author", ["UNRESOLVE T1", "warned=True open=True"]),
+            ("author", ["UNRESOLVE T1", "REPLY T1", "warned=True open=True"]),
             # Such as the queue itself, when the author has pushed an earlier commit again.
-            ("app", ["UNRESOLVE T1", "warned=True open=True"]),
+            ("app", ["UNRESOLVE T1", "REPLY T1", "warned=True open=True"]),
         ):
             with self.subTest(by=by):
                 page = conversation(warning(pr.head), threads=(thread("T1", by=by),))
                 expect(self.warn_about(pr, page), expected)
+        # The author can resolve it again and again, but gets only one reply, which nobody else can write for the queue.
+        for kind, expected in (("Bot", []), ("User", ["REPLY T1"])):
+            reply = {"body": queue["REOPENED"], "author": {"__typename": kind, "login": "test-mns"}}
+            page = conversation(warning(pr.head), threads=(thread("T1", by="author", replies=(reply,)),))
+            expect(self.warn_about(pr, page), ["UNRESOLVE T1", *expected, "warned=True open=True"])
         # Any other conversation is settled when it is resolved, whoever did it.
         page = conversation(warning(pr.head), threads=(thread("T1", by="author", review="R2"),))
         expect(self.warn_about(pr, page), ["warned=True open=False"])
