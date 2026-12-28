@@ -6,7 +6,7 @@ use std::hint::black_box;
 const N: u32 = 24;
 
 fn main() {
-    println!("{}", fibonacci(black_box(N)));
+    println!("Fibonacci: {}", fibonacci(black_box(N)));
 }
 
 fn fibonacci(n: u32) -> u64 {
