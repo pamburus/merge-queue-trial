@@ -13,7 +13,8 @@ name: Merge / Queue
 "on":
   # The end of the checks of a pull request, and the start of those of a push, after which the next pull request has its
   # turn. A push does not start the workflow itself, because the run would come from the release line, and the environment
-  # admits only the branches that it lists. The signal tells that auto-merge was enabled.
+  # admits only the branches that it lists. The signal tells that auto-merge was enabled. The start of the checks of a
+  # pull request from a fork brings the warnings about its sensitive files, before anyone approves these checks.
   workflow_run:
     workflows: [CI, Code scanning, Issue Resolution Signal, Release Rehearsal]
     types: [requested, completed]
@@ -38,8 +39,10 @@ jobs:
       startsWith(github.event.workflow_run.head_branch, 'queue/')) &&
       (github.event.workflow_run.name != 'Issue Resolution Signal' ||
       github.event.workflow_run.display_title == 'Auto-merge enabled')) ||
-      (github.event.action == 'requested' && github.event.workflow_run.event == 'push' &&
-      !startsWith(github.event.workflow_run.head_branch, 'queue/'))) &&
+      (github.event.action == 'requested' && (github.event.workflow_run.event == 'push' &&
+      !startsWith(github.event.workflow_run.head_branch, 'queue/') ||
+      github.event.workflow_run.name == 'CI' &&
+      github.event.workflow_run.head_repository.full_name != github.repository))) &&
       (github.event_name != 'check_run' ||
       contains(fromJSON('["codecov", "coderabbitai"]'), github.event.check_run.app.slug))
     runs-on: ubuntu-26.04
@@ -59,7 +62,7 @@ jobs:
     outputs:
       timer: ${{ steps.timer.outputs.timer }}
     steps:
-      # The label for the review has to come from the app, because CodeRabbit gets no event for one of the workflow token.
+      # The status has to come from the app, because the rulesets accept it from no other.
       - name: Generate GitHub App Token
         id: generate-token
         timeout-minutes: 2
