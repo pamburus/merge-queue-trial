@@ -91,14 +91,14 @@ def next_steps(
     prs: list[Any],
     *,
     runs: Iterable[tuple[tuple[str, int], str, int]] = (),
-    others: Iterable[tuple[tuple[str, int], str, int]] = (),
-    events: tuple[tuple[str | None, int], ...] = (),
+    events: tuple[tuple[str, int], ...] = (),
     opinions: Iterable[dict[str, Any]] = (),
+    confirmed: bool = True,
 ) -> list[str]:
     """Return the kinds of the steps that the queue takes for pull requests, from what GitHub reports.
 
-    Each has the same check runs and events, all with their minutes ago. An event is a label that the owner has added,
-    or a force push if it has no label. The other check runs of the commit are from another branch.
+    Each has the same check runs and labels that the owner has added, all with their minutes ago. The owner has maybe
+    confirmed the head of the first one.
     """
 
     def ago(minutes: int) -> str:
@@ -112,36 +112,21 @@ def next_steps(
             "output": {"title": None},
             "started_at": ago(minutes),
             "completed_at": ago(minutes),
-            "check_suite": {"id": branch},
         }
-        for branch, found in ((prs[0].branch, runs), ("other", others))
-        for (name, app), conclusion, minutes in found
-    ]
-    workflows = [
-        {
-            "check_suite_id": branch,
-            "head_branch": branch,
-            "head_repository": {"node_id": prs[0].repository},
-            "created_at": ago(60),
-        }
-        for branch in (prs[0].branch, "other")
+        for (name, app), conclusion, minutes in runs
     ]
     owner = {"__typename": "User", "login": "owner"}
     labeled = [
         {"__typename": "LabeledEvent", "label": {"name": label}, "actor": owner, "createdAt": ago(minutes)}
         for label, minutes in events
-        if label
     ]
-    pushes = [
-        {"__typename": "HeadRefForcePushedEvent", "createdAt": ago(minutes)} for label, minutes in events if not label
-    ]
-    page = {"pullRequest": conversation(opinions=tuple(opinions)) | {"timelineItems": {"nodes": [*labeled, *pushes]}}}
+    asked = (thread("T1", warning(prs[0].head), by="owner" if confirmed else None),)
+    found = conversation(opinions=tuple(opinions), threads=asked) | {"timelineItems": {"nodes": labeled}}
+    page = {"pullRequest": found}
     github = GitHub("o/r", PAIRS)
     steps: list[str] = []
 
     def pages(path: str) -> list[Any]:
-        if path.startswith("actions/runs"):
-            return [{"workflow_runs": workflows}]
         return [{"check_runs": checks} if "check-runs" in path else []]
 
     def take(_pr: object, step: Any) -> bool:  # noqa: ANN401 - the class is from the script
@@ -156,6 +141,7 @@ def next_steps(
         patch.object(github, "pages", side_effect=pages),
         patch.object(github, "clean"),
         patch.object(github, "changes", return_value={}),
+        patch.object(github, "may_write", side_effect=lambda login: login == "owner"),
         patch.object(github, "take", side_effect=take),
         patch("builtins.print"),
     ):
@@ -164,6 +150,11 @@ def next_steps(
 
 
 WARNING_CALLS = ("START_WARNING", "ADD_WARNING", "SUBMIT_WARNING", "DELETE_WARNING", "RESOLVE", "UNRESOLVE", "REPLY")
+
+
+def raw_changes(*paths: str, mode: str = "100644") -> dict[str, str]:
+    """Return changed files in the form of git, with their new mode."""
+    return dict.fromkeys(paths, f":100644 {mode} {'0' * 40} {'1' * 40} M")
 
 
 def warning(head: str, target: str = "stable", **changes: Any) -> dict[str, Any]:  # noqa: ANN401 - as in the response of GitHub
@@ -226,11 +217,11 @@ class FakeRepository:
         self.taken.append((pr.number, step.kind.name))
         return pr.number == self.changed or step.kind not in {Kind.LEAVE, Kind.DROP}
 
-    def warn_about(self, pr: Any) -> None:  # noqa: ANN401 - the class is from the script
-        """Record the warnings about a fork."""
+    def ask_about(self, pr: Any) -> None:  # noqa: ANN401 - the class is from the script
+        """Record the conversations about a fork."""
         if pr.number == self.broken:
             raise queue["QueueError"]
-        self.tidied.append(f"warn {pr.number}")
+        self.tidied.append(f"ask {pr.number}")
 
     def refresh(self, pr: Any, now: datetime) -> None:  # noqa: ANN401 - the class is from the script
         """Record the update of a comment."""
@@ -374,22 +365,20 @@ class StepTest(TestCase):
     def test_fork(self) -> None:
         """The checks of a fork wait for the approval of its workflows, and it leaves without one of its last commit."""
         policy = queue["APPROVED"]
-        ready: dict[str, Any] = {"fork": True, "checks": {policy: Check("SUCCESS")}, "allowed": NOW}
+        ready: dict[str, Any] = {"fork": True, "checks": {policy: Check("SUCCESS")}, "asked": True}
         for checks in ({}, {policy: Check("")}):
             with self.subTest(checks=checks):
                 self.check("PARK", fork=True, checks=checks, approved=True)
         self.check("LEAVE", **ready)
-        self.check("PARK", **ready, approved=True, warned=False)
+        self.check("PARK", **ready | {"asked": False}, approved=True)
         self.check("START_CHECKS", **ready, approved=True)
         # Also when somebody takes the approval back later.
-        self.check("LEAVE", **ready | {"checks": REVIEWED}, status=ACCEPTED)
+        self.check("LEAVE", **ready | {"checks": REVIEWED | ready["checks"]}, status=ACCEPTED)
         self.check("START_CHECKS", checks={})
         # Nothing starts a cancelled check again.
         for minutes, step in ((5, "PARK"), (20, "LEAVE")):
             cancelled = Check("CANCELLED", ended=NOW - timedelta(minutes=minutes))
             self.check(step, fork=True, checks={policy: cancelled}, approved=True)
-            # It has passed before, so the approval stays, and the checks of the queue start.
-            self.check("START_CHECKS", **ready | {"checks": {policy: cancelled}}, approved=True)
 
     def test_entering_again(self) -> None:
         """A pull request starts from the first step when auto-merge was enabled after its last one."""
@@ -463,7 +452,6 @@ class StepTest(TestCase):
         node = {
             "number": 1,
             "isDraft": False,
-            "createdAt": LONG_AGO.isoformat(),
             "baseRefName": "stable",
             "headRefName": "x",
             "headRefOid": "head1",
@@ -540,26 +528,57 @@ class CommentTest(TestCase):
             ("cargo.toml", "Dependencies"),
             ("src/main.rs", None),
             ("docs/build.rs.md", None),
+            ("some/new/place.rs", "ordinary"),
         ):
             with self.subTest(path):
-                found = [name for name, paths in queue["sensitive"]([path]).items() if paths == [path]]
+                found = [name for name, paths in queue["sensitive"](raw_changes(path)).items() if paths == [path]]
                 expect([kind in name for name in found], [True] if kind else [])
+
+    def test_files_that_are_not_ordinary(self) -> None:
+        """Whatever is not known to be ordinary needs a look, so that no name gets past the list of sensitive ones."""
+        for path, mode, ordinary in (
+            ("src/main.rs", "100644", True),
+            ("crates/heapopt/tests/a-b/c.rs", "100644", True),
+            ("src/testing/assets/fixtures/themes/@base.yaml", "100644", True),
+            ("docs/a.md", "000000", True),
+            ("README.md", "100644", True),
+            # Names that macOS takes for AGENTS.md and justfile.
+            ("crates/x/AGENT\u017f.md", "100644", False),
+            ("ju\ufb06file", "100644", False),
+            # A link in place of a directory of settings, and one that looks like code.
+            (".cursor", "120000", False),
+            ("src/a.rs", "120000", False),
+            ("src/a.rs", "100755", False),
+            ("extra2", "160000", False),
+            # Tools that nobody has thought of.
+            ("crates/x/.cursor/rules/a.mdc", "100644", False),
+            ("src/.hidden/a.rs", "100644", False),
+            ("GNUmakefile", "100644", False),
+            ("tests/conftest.py", "100644", False),
+            ("build/git_info.rs", "100644", False),
+            ("docs/a.md\n", "100644", False),
+        ):
+            with self.subTest(path=path, mode=mode):
+                expect(not queue["sensitive"](raw_changes(path, mode=mode)), ordinary)
 
     def test_text_of_the_warnings(self) -> None:
         """Each sensitive file gets a conversation, or each kind of them when there are many."""
-        few = queue["sensitive"](["Cargo.toml", "build.rs", "src/a.rs", "scripts/a.py"])
+        few = queue["sensitive"](raw_changes("Cargo.toml", "build.rs", "src/a.rs", "scripts/a.py"))
         expect([path for path, _ in queue["warnings"](few, "URL")], ["scripts/a.py", "build.rs", "Cargo.toml"])
-        many = queue["sensitive"](["build.rs", *(f"scripts/{n:02}.py" for n in range(30))])
+        many = queue["sensitive"](raw_changes("build.rs", *(f"scripts/{n:02}.py" for n in range(30))))
         found = queue["warnings"](many, "URL")
         expect([path for path, _ in found], ["scripts/00.py", "build.rs"])
         expect("[`scripts/19.py`](URL#diff-" in found[0][1] and "and 10 more" in found[0][1], expected=True)
         # The author chooses the names, so nothing but a plain name gets into the text.
         names = ["scripts/`@someone`.py", "scripts/x\n# Title"]
-        text = queue["warning_summary"](queue["sensitive"](names), pull_request(head="abc"), 3, "URL")
+        text = queue["summary"](queue["sensitive"](raw_changes(*names)), pull_request(head="abc"), 3, "URL")
         expect(any(part in text for part in ("@someone", "# Title")), expected=False)
         expect("Commit: abc" in text and "Other changed files: 3." in text, expected=True)
+        expect("sensitive" in text, expected=True)
+        text = queue["summary"]({}, pull_request(), 1, "URL")
+        expect("Each commit" in text and "sensitive" not in text, expected=True)
         # GitHub refuses a long text, so a long name is not shown.
-        text = queue["warning_summary"](queue["sensitive"](["scripts/" + "x" * 4000]), pull_request(), 0, "URL")
+        text = queue["summary"](queue["sensitive"](raw_changes("scripts/" + "x" * 4000)), pull_request(), 0, "URL")
         expect("a file with an unusual name" in text and "xx" not in text, expected=True)
 
 
@@ -926,9 +945,9 @@ class AdvanceTest(TestCase):
                 expect(repository.tidied, expected)
 
     def test_forks_are_looked_at_first(self) -> None:
-        """All forks get their warnings, also outside a queue, and an error with one of them holds up nothing."""
+        """All forks get their conversations, also outside a queue, and an error with one of them holds up nothing."""
         prs = [pull_request(1, fork=True, target="master", enabled=None), pull_request(2, fork=True, draft=True)]
-        for broken, expected in ((0, ["warn 1", "warn 2", "clean 3"]), (1, ["warn 2", "clean 3"])):
+        for broken, expected in ((0, ["ask 1", "ask 2", "clean 3"]), (1, ["ask 2", "clean 3"])):
             repository = FakeRepository([*prs, pull_request(3)], broken=broken)
             with self.subTest(broken=broken), patch("builtins.print"):
                 result = queue["advance"](repository, ["stable"], dry_run=False, now=NOW)
@@ -1369,7 +1388,6 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
         return {
             "number": pr.number,
             "isDraft": False,
-            "createdAt": LONG_AGO.isoformat(),
             "author": {"__typename": kind, "login": pr.author},
             "baseRefName": "stable",
             "headRefName": f"fix/{pr.number}",
@@ -1570,7 +1588,7 @@ class UpdateTest(TestCase):
         run_git(self.remote, "init", "--quiet", "--initial-branch=stable")
         self.bump("0.1.0-alpha.3")
         run_git(self.remote, "switch", "--quiet", "--create", "fix/1")
-        self.head = self.commit("change")
+        self.head = self.commit("src/change.rs")
         run_git(self.remote, "switch", "--quiet", "--create", "source", "stable")
         self.source = self.commit("source")
         run_git(self.remote, "switch", "--quiet", "stable")
@@ -1745,8 +1763,8 @@ class UpdateTest(TestCase):
         expect(run_git(self.remote, "log", "-1", "--format=%P", "fix/1").split(), [self.head, self.target])
         expect(run_git(self.remote, "log", "-1", "--format=%an, %cn", "fix/1").strip(), "test, queue")
         files = run_git(self.remote, "ls-tree", "--name-only", "fix/1").split()
-        expect(files, ["Cargo.lock", "Cargo.toml", "change"])
-        expect((self.clone / "change").exists(), expected=False)
+        expect(files, ["Cargo.lock", "Cargo.toml", "src"])
+        expect((self.clone / "src/change.rs").exists(), expected=False)
 
     def test_pull_request_that_changed(self) -> None:
         """The branch of a pull request that has just left the queue, or has another target, is not updated."""
@@ -1819,8 +1837,8 @@ class UpdateTest(TestCase):
         return pull_request(head=head, fork=True, enabled=None, **changes)
 
     @staticmethod
-    def warn_about(pr: Any, page: dict[str, Any], *, refused: tuple[str, ...] = ()) -> list[str]:  # noqa: ANN401 - the class is from the script
-        """Return what the queue changes to bring the warnings about a pull request up to date."""
+    def ask_about(pr: Any, page: dict[str, Any], *, refused: tuple[str, ...] = ()) -> list[str]:  # noqa: ANN401 - the class is from the script
+        """Return what the queue changes to bring the conversations about a pull request up to date."""
         github = GitHub("o/r", PAIRS)
         calls: list[str] = []
 
@@ -1828,7 +1846,9 @@ class UpdateTest(TestCase):
             name = next(name for name in WARNING_CALLS if queue[name] == query)
             # GitHub refuses these to the app of the queue, and a review has to come from it.
             expect((env or {}).get("GH_TOKEN"), "lander" if "RESOLVE" in name else None)
-            calls.append(f"{name} {variables.get('path') or variables.get('id') or variables['head']}")
+            about = "commit" if pr.head[:8] in variables.get("body", "") and name == "ADD_WARNING" else name
+            shown = variables.get("path") or variables.get("id") or variables["head"]
+            calls.append(f"{about} {shown}")
             added = None if variables.get("path") in refused else {"id": "T"}
             return {
                 "addPullRequestReview": {"pullRequestReview": {"id": "new"}},
@@ -1846,126 +1866,101 @@ class UpdateTest(TestCase):
             patch.object(github, "write", side_effect=lambda path, *_: calls.append(path)),
             patch.dict(GitHub.take.__globals__, {"lookup": lookup}),
             patch.dict(os.environ, {"AUTOMERGE_TOKEN": "lander"}),
+            patch("builtins.print"),
         ):
-            github.warn_about(pr)
+            github.ask_about(pr)
             found = github.details(pr, NOW)
-            calls.append(f"warned={found.warned} open={found.open_threads}")
+            calls.append(f"asked={found.asked} open={found.open_threads}")
         return calls
 
-    def test_warnings_about_a_fork(self) -> None:
-        """New warnings appear all at once, and replace those of an earlier commit."""
+    def test_conversations_about_a_fork(self) -> None:
+        """Each commit gets a conversation, and each sensitive file another one. They replace those of an old commit."""
         label = "issues/1/labels"
-        expect(self.warn_about(self.fork("src/a.rs"), conversation()), ["warned=True open=False"])
+        pr = self.fork("src/a.rs")
+        start = f"START_WARNING {pr.head}"
+        expect(
+            self.ask_about(pr, conversation()),
+            [start, "commit src/a.rs", "SUBMIT_WARNING new", "asked=False open=False"],
+        )
         pr = self.fork("build.rs", "scripts/a.py")
-        posted = [f"START_WARNING {pr.head}", "ADD_WARNING scripts/a.py", "ADD_WARNING build.rs", "SUBMIT_WARNING new"]
-        expect(self.warn_about(pr, conversation()), [label, *posted, "warned=False open=False"])
+        start = f"START_WARNING {pr.head}"
+        added = ["commit build.rs", "ADD_WARNING scripts/a.py", "ADD_WARNING build.rs", "SUBMIT_WARNING new"]
+        expect(self.ask_about(pr, conversation()), [label, start, *added, "asked=False open=False"])
         labeled = replace(pr, labels=frozenset({queue["SENSITIVE_LABEL"]}))
-        # What an interrupted run has left goes first, and nobody but the app can have posted a warning.
+        # What an interrupted run has left goes first, and nobody but the app can have started one.
         pending = conversation({"id": "R1"}, threads=(thread("T1", warning(pr.head, state="PENDING")),))
-        expect(self.warn_about(labeled, pending)[:2], ["DELETE_WARNING R1", posted[0]])
+        expect(self.ask_about(labeled, pending)[:2], ["DELETE_WARNING R1", start])
         other = warning(pr.head, author={"__typename": "User", "login": "test-mns"})
         by_other = conversation(threads=(thread("T1", other, by="owner"),))
-        expect(self.warn_about(labeled, by_other), [*posted, "warned=False open=False"])
+        expect(self.ask_about(labeled, by_other), [start, *added, "asked=False open=False"])
         older = warning("older")
         old = conversation(threads=(thread("T1", older), thread("T2", older, by="owner")))
-        expect(self.warn_about(labeled, old), [*posted, "RESOLVE T1", "warned=False open=True"])
+        expect(self.ask_about(labeled, old), [start, *added, "RESOLVE T1", "asked=False open=True"])
         # Nothing sensitive is left.
         clean = pull_request(head=self.head, fork=True, labels=labeled.labels)
-        removed = f"{label}/external%3A%20sensitive%20changes"
-        expect(self.warn_about(clean, old), ["RESOLVE T1", removed, "warned=True open=True"])
-        # Without the label, there are no old ones.
-        expect(self.warn_about(replace(clean, labels=frozenset()), old), ["warned=True open=True"])
+        done = conversation(threads=(thread("T1", warning(self.head), by="owner"),))
+        expect(self.ask_about(clean, done), [f"{label}/external%3A%20sensitive%20changes", "asked=True open=False"])
 
-    def test_warnings_after_a_change_of_the_target(self) -> None:
-        """The changes depend on the target, so the warnings about another one are replaced, also for the same head."""
-        pr = self.fork("build.rs", labels=frozenset({queue["SENSITIVE_LABEL"]}))
+    def test_approval_on_an_old_page(self) -> None:
+        """GitHub stores an approval with the newest commit, but it counts only when somebody has confirmed that one."""
+        policy = (queue["APPROVED"], "success", 60)
+        opinion = {"state": "APPROVED", "author": {"__typename": "User"}, "commit": {"oid": "newer"}}
+        pr = pull_request(head="newer", fork=True)
+        for confirmed, expected in ((True, "START_CHECKS"), (False, "LEAVE")):
+            with self.subTest(confirmed=confirmed):
+                expect(next_steps([pr], runs=[policy], opinions=[opinion], confirmed=confirmed), [expected])
+
+    def test_change_of_the_target(self) -> None:
+        """The changes depend on the target, so the conversations are replaced, also for the same head."""
+        pr = self.fork("src/a.rs")
         page = conversation(threads=(thread("T1", warning(pr.head, "master")),))
-        posted = [f"START_WARNING {pr.head}", "ADD_WARNING build.rs", "SUBMIT_WARNING new"]
-        expect(self.warn_about(pr, page), [*posted, "RESOLVE T1", "warned=False open=True"])
+        started = [f"START_WARNING {pr.head}", "commit src/a.rs", "SUBMIT_WARNING new"]
+        expect(self.ask_about(pr, page), [*started, "RESOLVE T1", "asked=False open=True"])
 
-    def test_warnings_that_github_refuses(self) -> None:
-        """The name of one file cannot keep the warnings about the others away, and none is lost."""
+    def test_names_that_github_refuses(self) -> None:
+        """The name of one file cannot keep the conversations about the others away, and none is lost."""
         pr = self.fork("build.rs", "scripts/a.py", labels=frozenset({queue["SENSITIVE_LABEL"]}))
-        calls = self.warn_about(pr, conversation(), refused=("scripts/a.py",))
-        added = ["ADD_WARNING scripts/a.py", "ADD_WARNING build.rs", "ADD_WARNING build.rs", "SUBMIT_WARNING new"]
-        expect(calls[1:-1], added)
-        posted = True
-        try:
-            self.warn_about(pr, conversation(), refused=("scripts/a.py", "build.rs"))
-        except queue["QueueError"]:
-            posted = False
-        expect(posted, expected=False)
+        calls = self.ask_about(pr, conversation(), refused=("scripts/a.py",))
+        added = ["commit build.rs", "ADD_WARNING scripts/a.py", "ADD_WARNING build.rs", "ADD_WARNING build.rs"]
+        expect(calls[1:-1], [*added, "SUBMIT_WARNING new"])
+        # Without any, nothing is submitted, so the queue does not take the pull request.
+        calls = self.ask_about(pr, conversation(), refused=("scripts/a.py", "build.rs"))
+        expect(("SUBMIT_WARNING new" in calls, calls[-1]), (False, "asked=False open=False"))
 
     def test_branch_without_a_common_history(self) -> None:
         """An outsider can push such a branch, which is no reason for a failed run."""
         run_git(self.remote, "switch", "--quiet", "--orphan", "other")
         pr = pull_request(head=self.commit("build.rs"), fork=True, enabled=None)
         run_git(self.remote, "update-ref", "refs/heads/fix/1", pr.head)
-        expect(self.warn_about(pr, conversation()), ["warned=True open=False"])
+        expect(self.ask_about(pr, conversation()), ["asked=False open=False"])
 
-    def test_who_resolves_a_warning(self) -> None:
-        """A warning is settled only when somebody with write access has resolved it."""
-        pr = self.fork("build.rs", labels=frozenset({queue["SENSITIVE_LABEL"]}))
+    def test_who_resolves_a_conversation(self) -> None:
+        """A conversation is settled only when somebody with write access has resolved it."""
+        pr = self.fork("src/a.rs")
         for by, expected in (
-            (None, ["warned=True open=True"]),
-            ("owner", ["warned=True open=False"]),
-            ("author", ["REPLY T1", "UNRESOLVE T1", "warned=True open=True"]),
+            (None, ["asked=True open=True"]),
+            ("owner", ["asked=True open=False"]),
+            ("author", ["REPLY T1", "UNRESOLVE T1", "asked=True open=True"]),
             # Such as the queue itself, when the author has pushed an earlier commit again.
-            ("app", ["REPLY T1", "UNRESOLVE T1", "warned=True open=True"]),
+            ("app", ["REPLY T1", "UNRESOLVE T1", "asked=True open=True"]),
         ):
             with self.subTest(by=by):
                 page = conversation(threads=(thread("T1", warning(pr.head), by=by),))
-                expect(self.warn_about(pr, page), expected)
+                expect(self.ask_about(pr, page), expected)
         # The author can resolve it again and again, but gets only one reply, which nobody else can write for the queue.
         for kind, expected in (("Bot", []), ("User", ["REPLY T1"])):
             reply = {"body": queue["REOPENED"], "author": {"__typename": kind, "login": "test-mns"}}
             page = conversation(threads=(thread("T1", warning(pr.head), by="author", replies=(reply,)),))
-            expect(self.warn_about(pr, page), [*expected, "UNRESOLVE T1", "warned=True open=True"])
+            expect(self.ask_about(pr, page), [*expected, "UNRESOLVE T1", "asked=True open=True"])
         # Any other conversation is settled when it is resolved, whoever did it.
         others = (thread("T1", warning(pr.head), by="owner"), thread("T2", None, by="author"))
         page = conversation(threads=others)
-        expect(self.warn_about(pr, page), ["warned=True open=False"])
-
-    def test_when_the_workflows_were_approved(self) -> None:
-        """The approval of the workflows counts since the last force push, which can bring an old commit back."""
-        policy, build = queue["APPROVED"], (BUILD, "success", 60)
-        review = {"state": "APPROVED", "author": {"__typename": "User"}, "commit": {"oid": "head"}}
-        opinions = [review | {"submittedAt": (NOW - timedelta(minutes=2)).isoformat()}]
-        for runs, pushed, expected in (
-            ([(policy, "success", 60)], None, "START_CHECKS"),
-            # The reviewer has maybe seen another commit, and nobody has let the workflows run since.
-            ([(policy, "success", 60)], 5, "PARK"),
-            ([(policy, "success", 1), (policy, "success", 60)], 5, "LEAVE"),
-            ([(policy, "success", 3), (policy, "success", 60)], 5, "START_CHECKS"),
-            # A check that failed because of the title has run as well.
-            ([(policy, "success", 1), (policy, "failure", 10)], None, "START_CHECKS"),
-            ([(policy, "cancelled", 10)], None, "PARK"),
-        ):
-            with self.subTest(runs=runs, pushed=pushed):
-                pr = pull_request(head="head", fork=True)
-                events = ((None, pushed),) if pushed else ()
-                expect(next_steps([pr], runs=(*runs, build), events=events, opinions=opinions), [expected])
-
-    def test_commit_of_another_pull_request(self) -> None:
-        """A commit that a maintainer has let run in another pull request needs that here as well."""
-        policy = queue["APPROVED"]
-        review = {"state": "APPROVED", "author": {"__typename": "User"}, "commit": {"oid": "head"}}
-        opinions = [review | {"submittedAt": (NOW - timedelta(minutes=2)).isoformat()}]
-        before = [(policy, "success", 50)]
-        pr = pull_request(head="head", fork=True)
-        expect(next_steps([pr], others=before, opinions=opinions), ["PARK"])
-        expect(next_steps([pr], others=before, runs=[(policy, "success", 1)], opinions=opinions), ["LEAVE"])
-        expect(next_steps([pr], others=before, runs=[(policy, "success", 3)], opinions=opinions), ["START_CHECKS"])
-        # The same branch can have had a pull request before this one.
-        again = replace(pr, opened=NOW - timedelta(minutes=30))
-        expect(next_steps([again], runs=before, opinions=opinions), ["PARK"])
+        expect(self.ask_about(pr, page), ["asked=True open=False"])
 
     def test_who_approves(self) -> None:
-        """Only the approval of the last commit by a person after its workflows counts, and nobody may object."""
+        """Only the approval of the last commit by a person counts, and no other person may object."""
         for opinions, expected in (
             ([("User", "APPROVED", "head")], True),
-            # GitHub stores the approval with the newest commit, which the person has maybe not seen.
-            ([("User", "APPROVED", "head", 20)], False),
             ([("User", "APPROVED", "older")], False),
             ([("Bot", "APPROVED", "head")], False),
             ([("User", "DISMISSED", "head")], False),
@@ -1975,17 +1970,11 @@ class UpdateTest(TestCase):
         ):
             with self.subTest(opinions=opinions):
                 reviews = [
-                    {
-                        "state": state,
-                        "author": {"__typename": kind},
-                        "commit": {"oid": head},
-                        "submittedAt": (NOW - timedelta(minutes=minutes[0] if minutes else 1)).isoformat(),
-                    }
-                    for kind, state, head, *minutes in opinions
+                    {"state": state, "author": {"__typename": kind}, "commit": {"oid": head}}
+                    for kind, state, head in opinions
                 ]
-                # The workflows of the head ran first ten minutes ago, and once more since.
-                runs = ((queue["APPROVED"], "success", 10), (queue["APPROVED"], "success", 0))
-                steps = next_steps([pull_request(head="head", fork=True)], runs=runs, opinions=reviews)
+                pr = pull_request(head="head", fork=True)
+                steps = next_steps([pr], runs=((queue["APPROVED"], "success", 10),), opinions=reviews)
                 expect(steps, ["START_CHECKS" if expected else "LEAVE"])
 
     def test_names_of_authors(self) -> None:
@@ -2030,7 +2019,7 @@ class UpdateTest(TestCase):
 
     def test_conflict(self) -> None:
         """A target that has just moved into a conflict takes the pull request out."""
-        self.commit("change", "another\n")
+        self.commit("src/change.rs", "another\n")
         expect(self.update("fix/1", self.head), ["it has conflicts with its target branch"])
         expect(run_git(self.remote, "rev-parse", "fix/1").strip(), self.head)
 
