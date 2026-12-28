@@ -106,6 +106,7 @@ ACCEPTED = "Checked and reviewed"
 LEFT = "Left the queue, see the comment"
 # Begins the comment about it.
 LEFT_COMMENT = "This pull request left the merge queue"
+UPDATE_ADVICE = "Merge the target branch into the branch of this pull request, solve the problem there, and push."
 
 # How long the checks may take before the pull request gives up its place, and a review before a person is told.
 STEP_LIMIT = timedelta(hours=3)
@@ -310,18 +311,23 @@ class Step:
     reason: str
     checks: tuple[tuple[str, str], ...] = ()
     """The names of the checks that the reason is about, and their pages, which a comment lists."""
+    actions: tuple[str, ...] = ()
+    """What a person can do about it, one of which is enough."""
 
     def __str__(self) -> str:
         """Return the reason in one line, for the log."""
         return f"{self.reason}: {', '.join(name for name, _ in self.checks)}" if self.checks else self.reason
 
-    @property
-    def comment(self) -> str:
-        """Return the reason for a comment, with a list of the checks."""
-        if not self.checks:
-            return f"{self.reason}."
-        items = (f"* [{name}]({url})" if url else f"* {name}" for name, url in self.checks)
-        return "\n".join((f"{self.reason}:", "", *items))
+    def comment(self, *last: str) -> str:
+        """Return a comment with a caption, the reason and what to do, which ends with the last steps."""
+        reason = f"{self.reason[0].upper()}{self.reason[1:]}"
+        items = [f"* [{name}]({url})" if url else f"* {name}" for name, url in self.checks]
+        reasons = [f"**{reason}:**", "", *items] if items else [f"**Reason:** {reason}."]
+        first = self.actions or ("Solve the problem above.",)
+        # Several ways to solve it are nested under one step.
+        solve = [f"1. {first[0]}"] if len(first) == 1 else ["1. Do one of these:", *(f"   * {way}" for way in first)]
+        steps = [*solve, *(f"{number}. {step}" for number, step in enumerate(last, 2))]
+        return "\n".join((f"> [!CAUTION]\n> **{LEFT_COMMENT}**", "", *reasons, "", "**What to do:**", "", *steps))
 
 
 class Repository(Protocol):
@@ -418,7 +424,7 @@ def next_step(pr: PullRequest, repository: Repository, required: frozenset[Key],
         return Step(Kind.LEAVE, "of a problem that only the log of an earlier run names, which was interrupted")
     branch = branch_step(pr, repository)
     if pr.open_threads and not (branch and branch.kind is Kind.PARK):
-        return Step(Kind.LEAVE, "it has unresolved review threads")
+        return Step(Kind.LEAVE, "it has unresolved review threads", actions=("Resolve the review threads.",))
     return (
         branch
         or failure_step(pr, required - {REVIEW}, now)
@@ -438,7 +444,10 @@ def failure_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> St
     known = {key: pr.checks[key] for key in required & pr.checks.keys()}
     failed = [key for key, check in known.items() if check.conclusion not in PASSED | UNFINISHED]
     if failed:
-        return Step(Kind.LEAVE, "these checks failed", links(pr, failed))
+        actions = ["Push a fix.", "Rerun the failed jobs, if the failure has nothing to do with the change."]
+        if GATE in failed:
+            actions.append(f"If the slowdown is intended, add the label `{ACCEPTANCE_LABEL}`. It starts the gate again.")
+        return Step(Kind.LEAVE, "these checks failed", links(pr, failed), tuple(actions))
     if not pr.step or pr.status is None:
         return None
     cancelled = {key: check for key, check in known.items() if check.conclusion == "CANCELLED"}
@@ -446,7 +455,7 @@ def failure_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> St
     running = any(not check.conclusion for check in known.values())
     since = max([pr.status.since, *(check.ended for check in known.values())])
     if cancelled and not running and now - since > CANCELLED_LIMIT:
-        return Step(Kind.LEAVE, "these checks were cancelled and not started again", links(pr, cancelled))
+        return Step(Kind.LEAVE, "these checks were cancelled and not started again", links(pr, cancelled), ("Rerun these checks.",))
     return None
 
 
@@ -460,7 +469,7 @@ def branch_step(pr: PullRequest, repository: Repository) -> Step | None:
     try:
         reason = repository.outdated(pr)
     except ContentError as error:
-        return Step(Kind.LEAVE, str(error))
+        return Step(Kind.LEAVE, str(error), actions=(UPDATE_ADVICE,))
     if reason is None:
         return None
     if pr.remade:
@@ -492,7 +501,7 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
     again = [max(pr.checks[key].started, pr.checks[key].ended) for key in waiting if key in pr.checks]
     since = [pr.status.since] if checking else [time for time in again if time != NEVER]
     if any(now - time > STEP_LIMIT for time in since):
-        return Step(Kind.LEAVE, "these checks did not finish in time", links(pr, waiting))
+        return Step(Kind.LEAVE, "these checks did not finish in time", links(pr, waiting), ("Find out why they hang, then rerun them.",))
     if not checking:
         return None
     known = [pr.checks[key] for key in required & pr.checks.keys()]
@@ -527,7 +536,7 @@ def answer_step(pr: PullRequest, review: Check | None, now: datetime) -> Step | 
         return Step(Kind.START_REVIEW, "CodeRabbit has not reviewed it yet")
     if answer and answer.conclusion != "NEUTRAL":
         why = answer.title or answer.conclusion.lower()
-        return Step(Kind.LEAVE, f"CodeRabbit did not review it: {why}. {SKIP_ADVICE}")
+        return Step(Kind.LEAVE, f"CodeRabbit did not review it: {why}", actions=(f"{SKIP_ADVICE}.",))
     late = now - last > REVIEW_RETRY
     if not pr.notified and (now - first > REFUSED_LIMIT or (late and not answer)):
         return late_step(pr, "CodeRabbit refuses to review it" if answer else "CodeRabbit does not answer")
@@ -584,10 +593,9 @@ def rival_step(pr: PullRequest, prs: Iterable[PullRequest], repository: Reposito
         reason = (
             f"#{other.number} has the same commits, and its forward merges bring them to {pr.target}"
             if pr.target in repository.route(other.target)
-            else f"#{other.number} into {other.target} has the same commits, and the queue cannot take both. Close one "
-            "of them, or give it a branch with commits of its own"
+            else f"#{other.number} into {other.target} has the same commits, and the queue cannot take both"
         )
-        return Step(Kind.DROP, reason)
+        return Step(Kind.DROP, reason, actions=("Close one of them.", "Give one of them a branch with commits of its own."))
     return None
 
 
@@ -981,11 +989,11 @@ class GitHub:
         return any(run["status"] != "completed" for page in pages for run in page["check_runs"])
 
     def clean(self, prs: Iterable[PullRequest]) -> None:
-        """Delete the branches of the queue whose pull request is no longer in it, or has another head.
+        """Delete the branches of the queue whose pull request is closed, or has another head.
 
-        A branch stays while its checks run, because some of them, such as CodeQL, fail without it.
+        A branch stays while its checks run or can run again, because some of them, such as CodeQL, fail without it.
         """
-        wanted = {(f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}", pr.head) for pr in prs if pr.queued}
+        wanted = {(f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}", pr.head) for pr in prs}
         for line in checked_git("ls-remote", "origin", f"refs/heads/{BRANCHES}/*").splitlines():
             head, ref = line.split("\t")
             if (ref, head) not in wanted and not self.runs(head):
@@ -1026,8 +1034,7 @@ class GitHub:
         """
         if not self.unchanged(pr):
             return True
-        advice = "Once that is solved, for example by a new commit or a rerun of the failed check, enable auto-merge"
-        text = f"{LEFT_COMMENT} because {step.comment}\n\n{advice} again to put it back."
+        text = step.comment("Enable auto-merge again, which puts this pull request back into the queue.")
         if pr.step == LEFT and pr.status:
             # The run that has set the status knew the reason, so its comment stays the only one.
             self.comment(pr, text, LEFT_COMMENT, pr.status.since)
@@ -1036,11 +1043,11 @@ class GitHub:
             self.comment(pr, text)
         return self.take_out(pr)
 
-    def drop(self, pr: PullRequest, reason: str) -> bool:
+    def drop(self, pr: PullRequest, step: Step) -> bool:
         """Take a pull request out as `leave` does, but keep the status, which another one shares."""
         if not self.unchanged(pr):
             return True
-        self.comment(pr, f"{LEFT_COMMENT}: {reason}.")
+        self.comment(pr, step.comment())
         return self.take_out(pr)
 
     def take_out(self, pr: PullRequest) -> bool:
@@ -1080,7 +1087,7 @@ class GitHub:
                 try:
                     self.update(pr)
                 except ContentError as error:
-                    return self.leave(pr, Step(Kind.LEAVE, str(error)))
+                    return self.leave(pr, Step(Kind.LEAVE, str(error), actions=(UPDATE_ADVICE,)))
             case Kind.START_CHECKS:
                 self.start_checks(pr)
             case Kind.START_REVIEW:
@@ -1090,7 +1097,7 @@ class GitHub:
             case Kind.LEAVE:
                 return self.leave(pr, step)
             case Kind.DROP:
-                return self.drop(pr, step.reason)
+                return self.drop(pr, step)
             case Kind.NOTIFY:
                 self.notify(pr, step.reason)
             case Kind.WAIT | Kind.PARK | Kind.HOLD:
