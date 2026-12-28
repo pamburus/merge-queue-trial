@@ -36,7 +36,8 @@ The checks can reach the secrets of the repository, also with the code of a fork
 maintainer has approved the workflows of exactly that commit, which GitHub asks for with each push of an outsider. This
 needs the setting of the repository that all external contributors need an approval. Somebody with write access also has
 to approve the pull request of a fork in a review. Only a review of exactly that commit counts, so each push needs
-another one.
+another one. It also has to come after the approval of the workflows: GitHub stores a review with the newest commit,
+even if the reviewer has an older one on the screen, so an outsider could push just before the click.
 
 So that nobody overlooks a dangerous change, each run also looks at all pull requests of forks, whether they are in a
 queue or not. When one changes files that can run code on a build machine or the computer of a maintainer, the app adds
@@ -231,7 +232,7 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
     pullRequest(number: $number) {
       id
       latestOpinionatedReviews(first: 100, writersOnly: true) {
-        nodes { state author { __typename } commit { oid } }
+        nodes { state submittedAt author { __typename } commit { oid } }
       }
       reviews(last: 100) { nodes { id state body author { __typename login } commit { oid } } }
       reviewThreads(first: 100, after: $endCursor) {
@@ -365,7 +366,9 @@ class PullRequest:
     notified: bool = False
     """Whether a person knows that the review is late."""
     approved: bool = False
-    """Whether somebody with write access has approved exactly this head in a review, and nobody objects."""
+    """Whether somebody with write access has approved this head after its workflows, and nobody objects."""
+    allowed: datetime = NEVER
+    """When the workflows of the head of a fork first ran, which a maintainer has to approve."""
     warned: bool = True
     """Whether the warnings about the sensitive files that this head of a fork changes are there."""
 
@@ -519,12 +522,17 @@ def labels_of(timeline: Iterable[dict[str, Any]], label: str) -> list[dict[str, 
     return [event for event in timeline if (event.get("label") or {}).get("name") == label]
 
 
-def approves(reviews: Iterable[dict[str, Any]], head: str) -> bool:
-    """Tell whether a person has approved a head, and no other one objects. A review of a bot does not count."""
+def approves(reviews: Iterable[dict[str, Any]], head: str, since: datetime) -> bool:
+    """Tell whether a person has approved a head since then, and no other one objects. A bot does not count."""
     found = [review for review in reviews if (review["author"] or {}).get("__typename") == "User"]
     if any(review["state"] == "CHANGES_REQUESTED" for review in found):
         return False
-    return any(review["state"] == "APPROVED" and (review["commit"] or {}).get("oid") == head for review in found)
+    return any(
+        review["state"] == "APPROVED"
+        and (review["commit"] or {}).get("oid") == head
+        and datetime.fromisoformat(review["submittedAt"]) > since
+        for review in found
+    )
 
 
 def is_own(entry: dict[str, Any], mark: str) -> bool:
@@ -637,8 +645,8 @@ def approval_step(pr: PullRequest, now: datetime) -> Step | None:
         return None
     return Step(
         Kind.LEAVE,
-        f"nobody with write access has approved its last commit, {pr.head[:8]}, in a review",
-        actions=("Review the changes of this commit, and approve the pull request.",),
+        f"its last commit, {pr.head[:8]}, needs an approving review that is newer than the approval of its workflows",
+        actions=("Review the changes of this commit, then approve the pull request, also if you have done so before.",),
     )
 
 
@@ -1046,8 +1054,11 @@ class GitHub:
 
     def checked(self, pr: PullRequest, now: datetime) -> tuple[PullRequest, list[dict[str, Any]]]:
         """Return a pull request with its checks, and its timeline, which is empty when nothing depends on it."""
-        statuses = self.statuses(pr)
-        checks = latest([*self.check_runs(pr.head), *self.checks_from(statuses)])
+        runs, statuses = self.check_runs(pr.head), self.statuses(pr)
+        checks = latest([*runs, *self.checks_from(statuses)])
+        # The check runs again for some events, which takes no approval back.
+        passed = [run for run in runs if (run["name"], run["app"]["id"]) == APPROVED and run["conclusion"] == "success"]
+        allowed = min((datetime.fromisoformat(run["started_at"]) for run in passed), default=NEVER)
         needed = GATE in checks or SKIP_LABEL in pr.labels
         timeline = self.timeline(pr) if needed else []
         times = [datetime.fromisoformat(event["createdAt"]) for event in labels_of(timeline, ACCEPTANCE_LABEL)]
@@ -1058,7 +1069,7 @@ class GitHub:
             due = not pr.fork and now - max(times) <= START_LIMIT
             conclusion = "" if due or not checks[GATE].conclusion else "CANCELLED"
             checks[GATE] = replace(checks[GATE], conclusion=conclusion, started=max(times), ended=max(times))
-        return replace(with_history(pr, statuses), checks=checks), timeline
+        return replace(with_history(pr, statuses), checks=checks, allowed=allowed), timeline
 
     def details(self, pr: PullRequest, now: datetime) -> PullRequest:
         """Return a pull request with its checks and review threads."""
@@ -1069,7 +1080,7 @@ class GitHub:
             open_threads=any(not thread["isResolved"] for thread in threads),
             unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.added(timeline, SKIP_LABEL)),
             # GitHub gives the last approval or objection of each person who may write to the repository.
-            approved=approves(found["latestOpinionatedReviews"]["nodes"], pr.head),
+            approved=approves(found["latestOpinionatedReviews"]["nodes"], pr.head, pr.allowed),
         )
         if not pr.fork:
             return pr
