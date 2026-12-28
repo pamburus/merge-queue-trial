@@ -218,6 +218,8 @@ class Check:
     started: datetime = LONG_AGO
     title: str = ""
     ended: datetime = LONG_AGO
+    url: str = ""
+    """The page of the job, or of the report of another app."""
 
 
 @dataclass(frozen=True)
@@ -306,6 +308,20 @@ class Step:
 
     kind: Kind
     reason: str
+    checks: tuple[tuple[str, str], ...] = ()
+    """The names of the checks that the reason is about, and their pages, which a comment lists."""
+
+    def __str__(self) -> str:
+        """Return the reason in one line, for the log."""
+        return f"{self.reason}: {', '.join(name for name, _ in self.checks)}" if self.checks else self.reason
+
+    @property
+    def comment(self) -> str:
+        """Return the reason for a comment, with a list of the checks."""
+        if not self.checks:
+            return f"{self.reason}."
+        items = (f"* [{name}]({url})" if url else f"* {name}" for name, url in self.checks)
+        return "\n".join((f"{self.reason}:", "", *items))
 
 
 class Repository(Protocol):
@@ -348,7 +364,7 @@ def latest(runs: Iterable[dict[str, Any]]) -> dict[Key, Check]:
         # A run that has not started yet is later than all that have.
         started = datetime.fromisoformat(run["started_at"]) if run["started_at"] else NEVER
         ended = datetime.fromisoformat(run["completed_at"]) if run.get("completed_at") else started
-        check = Check(conclusion, started, run["output"]["title"] or "", ended)
+        check = Check(conclusion, started, run["output"]["title"] or "", ended, run.get("html_url") or "")
         if conclusion in NOT_RUN:
             asked = key == REVIEW and not check.title.startswith(NOT_ASKED)
             if asked and (skipped is None or check.started > skipped.started):
@@ -386,6 +402,11 @@ def with_history(pr: PullRequest, statuses: Iterable[dict[str, Any]]) -> PullReq
     return replace(pr, requests=requests, notified=any(step == DELAYED for _, step in steps))
 
 
+def links(pr: PullRequest, keys: Iterable[Key]) -> tuple[tuple[str, str], ...]:
+    """Return the names of checks with their pages, in order."""
+    return tuple(sorted((key[0], pr.checks[key].url if key in pr.checks else "") for key in keys))
+
+
 def names(keys: Iterable[Key]) -> str:
     """Return the names of checks for a message."""
     return ", ".join(sorted(name for name, _ in keys))
@@ -417,7 +438,7 @@ def failure_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> St
     known = {key: pr.checks[key] for key in required & pr.checks.keys()}
     failed = [key for key, check in known.items() if check.conclusion not in PASSED | UNFINISHED]
     if failed:
-        return Step(Kind.LEAVE, f"these checks failed: {names(failed)}")
+        return Step(Kind.LEAVE, "these checks failed", links(pr, failed))
     if not pr.step or pr.status is None:
         return None
     cancelled = {key: check for key, check in known.items() if check.conclusion == "CANCELLED"}
@@ -425,7 +446,7 @@ def failure_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> St
     running = any(not check.conclusion for check in known.values())
     since = max([pr.status.since, *(check.ended for check in known.values())])
     if cancelled and not running and now - since > CANCELLED_LIMIT:
-        return Step(Kind.LEAVE, f"these checks were cancelled and not started again: {names(cancelled)}")
+        return Step(Kind.LEAVE, "these checks were cancelled and not started again", links(pr, cancelled))
     return None
 
 
@@ -471,7 +492,7 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
     again = [max(pr.checks[key].started, pr.checks[key].ended) for key in waiting if key in pr.checks]
     since = [pr.status.since] if checking else [time for time in again if time != NEVER]
     if any(now - time > STEP_LIMIT for time in since):
-        return Step(Kind.LEAVE, f"these checks did not finish in time: {names(waiting)}")
+        return Step(Kind.LEAVE, "these checks did not finish in time", links(pr, waiting))
     if not checking:
         return None
     known = [pr.checks[key] for key in required & pr.checks.keys()]
@@ -807,6 +828,7 @@ class GitHub:
                 "conclusion": None if status["state"] == "pending" else status["state"],
                 "output": {"title": status["description"]},
                 "started_at": status["created_at"],
+                "html_url": status.get("target_url"),
             }
             for status in statuses
             if status["context"] != STATUS
@@ -995,7 +1017,7 @@ class GitHub:
         if not any((mark or text) in comment["body"] for comment in comments):
             self.write(f"issues/{pr.number}/comments", "-f", f"body={text}")
 
-    def leave(self, pr: PullRequest, reason: str) -> bool:
+    def leave(self, pr: PullRequest, step: Step) -> bool:
         """Take a pull request out of the queue and say why, unless somebody has just changed or merged it.
 
         The status goes first, so that no comment tells of it when the pull request goes on after all. Auto-merge goes
@@ -1005,7 +1027,7 @@ class GitHub:
         if not self.unchanged(pr):
             return True
         advice = "Once that is solved, for example by a new commit or a rerun of the failed check, enable auto-merge"
-        text = f"{LEFT_COMMENT} because {reason}.\n\n{advice} again to put it back."
+        text = f"{LEFT_COMMENT} because {step.comment}\n\n{advice} again to put it back."
         if pr.step == LEFT and pr.status:
             # The run that has set the status knew the reason, so its comment stays the only one.
             self.comment(pr, text, LEFT_COMMENT, pr.status.since)
@@ -1058,7 +1080,7 @@ class GitHub:
                 try:
                     self.update(pr)
                 except ContentError as error:
-                    return self.leave(pr, str(error))
+                    return self.leave(pr, Step(Kind.LEAVE, str(error)))
             case Kind.START_CHECKS:
                 self.start_checks(pr)
             case Kind.START_REVIEW:
@@ -1066,7 +1088,7 @@ class GitHub:
             case Kind.ACCEPT:
                 self.accept(pr)
             case Kind.LEAVE:
-                return self.leave(pr, step.reason)
+                return self.leave(pr, step)
             case Kind.DROP:
                 return self.drop(pr, step.reason)
             case Kind.NOTIFY:
@@ -1137,7 +1159,7 @@ def advance(repository: Repository, branches: list[str], *, dry_run: bool, now: 
 
 def attempt(repository: Repository, pr: PullRequest, step: Step, *, dry_run: bool) -> Result:
     """Take a step, unless in a dry run."""
-    print(f"#{pr.number} into {pr.target}: {step.kind.name.lower().replace('_', ' ')}, {step.reason}")
+    print(f"#{pr.number} into {pr.target}: {step.kind.name.lower().replace('_', ' ')}, {step}")
     waiting = step.kind not in {Kind.LEAVE, Kind.DROP}
     if not dry_run:
         try:
