@@ -1,2 +1,2 @@
 # Lines such as "Test / Nix=fail", see trial/check.sh
-Test / Nix=slow
+Test / Nix=fail
