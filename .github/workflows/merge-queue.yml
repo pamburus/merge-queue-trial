@@ -59,7 +59,7 @@ jobs:
     outputs:
       timer: ${{ steps.timer.outputs.timer }}
     steps:
-      # The labels have to come from the app, because those of the workflow token start no checks.
+      # The label for the review has to come from the app, because CodeRabbit gets no event for one of the workflow token.
       - name: Generate GitHub App Token
         id: generate-token
         timeout-minutes: 2
