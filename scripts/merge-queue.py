@@ -106,6 +106,9 @@ ACCEPTED = "Checked and reviewed"
 LEFT = "Left the queue, see the comment"
 # Begins the comment about it.
 LEFT_COMMENT = "This pull request left the merge queue"
+# A check that runs with each pull request, and so for one of an outsider only after a maintainer has approved its
+# workflows. GitHub asks for that again after each push.
+APPROVED: Key = ("PR / Policy", 15368)
 FORK_ADVICE = "Bring the branch up to date, with a new version if the change needs one, or ask the author to."
 UPDATE_ADVICE = "Merge the target branch into the branch of this pull request, solve the problem there, and push."
 
@@ -490,6 +493,10 @@ def unfinished(pr: PullRequest, required: frozenset[Key]) -> list[Key]:
 def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Step | None:
     """Return the step that gets the required checks done, or None when all but the review have run and passed."""
     if not pr.step or pr.status is None:
+        # The checks of the queue can reach the secrets of the repository. Auto-merge alone does not show that somebody has
+        # looked at this commit, because it can stay enabled when an outsider pushes.
+        if pr.fork and (APPROVED not in pr.checks or pr.checks[APPROVED].conclusion != "SUCCESS"):
+            return Step(Kind.PARK, "a maintainer has to approve the workflows of this commit, or they still run")
         return Step(Kind.START_CHECKS, "it is up to date")
     if not (waiting := unfinished(pr, required)):
         return None
@@ -978,9 +985,8 @@ class GitHub:
     def start_branch(pr: PullRequest) -> None:
         """Push the head to the branch of the queue, which starts the checks. The results count for the commit.
 
-        The checks can reach the secrets of the repository, also with the code of a fork. Only people with write access
-        can enable auto-merge, and that lets the same code run on the target branch. GitHub disables it when someone
-        without write access pushes, and only the head that was found with it enabled is pushed here.
+        The checks can reach the secrets of the repository, also with the code of a fork. This starts them only for a
+        commit that a maintainer has let the other checks run for, and whose pull request still has auto-merge enabled.
         """
         ref = f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}"
         # GitHub reports no push when the branch has the commit already.
