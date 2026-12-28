@@ -8,6 +8,6 @@ case "$behaviour" in
   '') sleep 3 ;;
   fail) exit 1 ;;
   slow) sleep 180 ;;
-  hang) sleep 1500 ;;
+  hang) sleep 17000 ;;
   *) echo "::error::Unknown behaviour $behaviour"; exit 1 ;;
 esac
