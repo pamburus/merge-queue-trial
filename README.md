@@ -16,3 +16,4 @@ A line.
 A line from a fork.
 A line that nobody has reviewed.
 A line.
+A line for the protected branches.
