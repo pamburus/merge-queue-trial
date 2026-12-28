@@ -106,6 +106,7 @@ ACCEPTED = "Checked and reviewed"
 LEFT = "Left the queue, see the comment"
 # Begins the comment about it.
 LEFT_COMMENT = "This pull request left the merge queue"
+FORK_ADVICE = "Bring the branch up to date, with a new version if the change needs one, or ask the author to."
 UPDATE_ADVICE = "Merge the target branch into the branch of this pull request, solve the problem there, and push."
 
 # How long the checks may take before the pull request gives up its place, and a review before a person is told.
@@ -475,7 +476,7 @@ def branch_step(pr: PullRequest, repository: Repository) -> Step | None:
     if pr.remade:
         return Step(Kind.PARK, "the forward-merge workflow has to make it again")
     if pr.fork:
-        return Step(Kind.LEAVE, f"{reason}, and the queue cannot update a branch of a fork")
+        return Step(Kind.LEAVE, f"{reason}, and the queue cannot update a branch of a fork", actions=(FORK_ADVICE,))
     if is_line(pr.branch):
         return Step(Kind.LEAVE, f"{reason}, and the queue must not change {pr.branch}, which is a release line")
     return Step(Kind.UPDATE, reason)
@@ -489,9 +490,6 @@ def unfinished(pr: PullRequest, required: frozenset[Key]) -> list[Key]:
 def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Step | None:
     """Return the step that gets the required checks done, or None when all but the review have run and passed."""
     if not pr.step or pr.status is None:
-        # The checks of the queue run with the secrets of the repository, so never on the code of a fork.
-        if pr.fork and any(key not in pr.checks for key in required):
-            return Step(Kind.LEAVE, "the queue does not run its checks on the code of a fork, so a maintainer has to open it from a branch")
         return Step(Kind.START_CHECKS, "it is up to date")
     if not (waiting := unfinished(pr, required)):
         return None
@@ -969,6 +967,8 @@ class GitHub:
     def start_checks(self, pr: PullRequest) -> None:
         """Start the expensive checks, unless a new pull request already has the label, which has started them."""
         required = self.required(pr.target) - {REVIEW}
+        if not self.unchanged(pr):
+            return
         if any(key not in pr.checks or pr.checks[key].conclusion == "CANCELLED" for key in required):
             self.start_branch(pr)
         # The status comes last, so that a run that is interrupted before it starts the checks again.
@@ -976,7 +976,12 @@ class GitHub:
 
     @staticmethod
     def start_branch(pr: PullRequest) -> None:
-        """Push the head to the branch of the queue, which starts the checks. The results count for the commit."""
+        """Push the head to the branch of the queue, which starts the checks. The results count for the commit.
+
+        The checks can reach the secrets of the repository, also with the code of a fork. Only people with write access
+        can enable auto-merge, and that lets the same code run on the target branch. GitHub disables it when someone
+        without write access pushes, and only the head that was found with it enabled is pushed here.
+        """
         ref = f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}"
         # GitHub reports no push when the branch has the commit already.
         if checked_git("ls-remote", "origin", ref).split("\t")[0] == pr.head:
