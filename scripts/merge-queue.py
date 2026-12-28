@@ -42,8 +42,8 @@ asks which commit was reviewed: the app adds a review of its own to each new com
 that names the commit and links to its changes. Somebody with write access resolves it to confirm the commit. This
 happens for all pull requests of forks, whether they are in a queue or not.
 
-So that nobody overlooks a dangerous change, there is another conversation on each file that can run code on a build
-machine or the computer of a maintainer, and on any file that is not an ordinary one of the program, and a label. When
+So that nobody overlooks a dangerous change, there is a label and another conversation on each file that can run code on
+a build machine or the computer of a maintainer, and on any file that is not surely an ordinary one of the program. When
 somebody without write access resolves a conversation of the app, it does not count, and the next run opens it again.
 
 A result of the performance gate counts only when it is newer than the last change of the label that accepts a
@@ -132,7 +132,7 @@ LEFT_COMMENT = "This pull request left the merge queue"
 APPROVED: Key = ("PR / Policy", 15368)
 APP = "test-mns"
 # The files that deserve a careful look in a pull request of a fork, by what makes them dangerous. The first match wins.
-# This only names the reason: any other file that is not ordinary needs a look as well, so nothing gets past a gap here.
+# This only names the reason: any other file that is not ordinary needs a look as well.
 SENSITIVE = {
     "⚙️ Run by the workflows": (
         *(".github/*", ".coderabbit.yaml", "codecov.yml", "build/ci/*", "build/docker/*", "scripts/*", "contrib/*"),
@@ -159,17 +159,21 @@ REOPENED = (
     "A maintainer has to do the review first."
 )
 REFUSED = "This is about another file than this one: GitHub accepts no conversation on it because of its name."
-OTHER = "❓ Not an ordinary file of the program"
-# An ordinary file has a plain name without a leading dot in any part, is in a known place, and is of a known type.
+OTHER = "❓ Could be read by a tool, or is unusual by its name, place or type"
+# An ordinary file has a plain name without a leading dot in any part, is in a known place, and is of a known type. In
+# files of some of these types, tools and agents look for settings and instructions, under names that nobody can list.
+# So a new file of such a type is not ordinary. The present ones that matter are above.
 ORDINARY = re.compile(
     r"""README\.md | LICENSE
     | (?: (?:crates/[\w-]+/)? (?:src|tests|benches) | docs | diagram | etc | sample | schema | specs )
       (?: / [\w@+-][\w.@+-]* )* / [\w@+-][\w.@+-]*
-      \. (?: rs | pest | capnp | md | txt | svg | mmd | toml | yaml | json | jsonl | log )""",
+      \. (?: rs | pest | capnp | svg | mmd | jsonl | log | (?P<settings> md | txt | toml | yaml | json ) )""",
     re.ASCII | re.VERBOSE,
 )
 # The modes of a regular file, which is not executable, and of a deleted one.
 ORDINARY_MODES = {"100644", "000000"}
+# The former mode of a new file.
+NEW = ":000000"
 SENSITIVE_LABEL = "external: sensitive changes"
 # Marks the review with the conversations, which only counts from the app of the queue. The target decides the changes.
 WARNING_MARK = "<!-- merge queue: review of a commit into {} -->"
@@ -564,7 +568,9 @@ def sensitive(changes: dict[str, str]) -> dict[str, list[str]]:
     lower = {kind: [pattern.lower() for pattern in patterns] for kind, patterns in SENSITIVE.items()}
     found: dict[str, list[str]] = {kind: [] for kind in (*SENSITIVE, OTHER)}
     for path, change in sorted(changes.items()):
-        ordinary = ORDINARY.fullmatch(path) and change.split(" ")[1] in ORDINARY_MODES
+        before, after, *_ = change.split(" ")
+        known = ORDINARY.fullmatch(path)
+        ordinary = known and after in ORDINARY_MODES and not (known["settings"] and before == NEW)
         kind = next((kind for kind, patterns in lower.items() if matches(path.lower(), patterns)), None)
         if kind or not ordinary:
             found[kind or OTHER].append(path)

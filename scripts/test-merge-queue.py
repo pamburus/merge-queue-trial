@@ -152,9 +152,9 @@ def next_steps(
 WARNING_CALLS = ("START_WARNING", "ADD_WARNING", "SUBMIT_WARNING", "DELETE_WARNING", "RESOLVE", "UNRESOLVE", "REPLY")
 
 
-def raw_changes(*paths: str, mode: str = "100644") -> dict[str, str]:
-    """Return changed files in the form of git, with their new mode."""
-    return dict.fromkeys(paths, f":100644 {mode} {'0' * 40} {'1' * 40} M")
+def raw_changes(*paths: str, modes: str = "100644 100644") -> dict[str, str]:
+    """Return changed files in the form of git, with their former and their new mode."""
+    return dict.fromkeys(paths, f":{modes} {'0' * 40} {'1' * 40} M")
 
 
 def warning(head: str, target: str = "stable", **changes: Any) -> dict[str, Any]:  # noqa: ANN401 - as in the response of GitHub
@@ -528,7 +528,7 @@ class CommentTest(TestCase):
             ("cargo.toml", "Dependencies"),
             ("src/main.rs", None),
             ("docs/build.rs.md", None),
-            ("some/new/place.rs", "ordinary"),
+            ("some/new/place.rs", "unusual"),
         ):
             with self.subTest(path):
                 found = [name for name, paths in queue["sensitive"](raw_changes(path)).items() if paths == [path]]
@@ -536,30 +536,41 @@ class CommentTest(TestCase):
 
     def test_files_that_are_not_ordinary(self) -> None:
         """Whatever is not known to be ordinary needs a look, so that no name gets past the list of sensitive ones."""
-        for path, mode, ordinary in (
-            ("src/main.rs", "100644", True),
-            ("crates/heapopt/tests/a-b/c.rs", "100644", True),
-            ("src/testing/assets/fixtures/themes/@base.yaml", "100644", True),
-            ("docs/a.md", "000000", True),
-            ("README.md", "100644", True),
+        same, new, deleted = "100644 100644", "000000 100644", "100644 000000"
+        for path, modes, ordinary in (
+            ("src/main.rs", same, True),
+            ("crates/heapopt/tests/a-b/c.rs", new, True),
+            ("src/testing/assets/fixtures/@base.log", new, True),
+            ("docs/a.md", same, True),
+            ("docs/a.md", deleted, True),
+            ("etc/defaults/config.toml", same, True),
+            ("README.md", same, True),
             # Names that macOS takes for AGENTS.md and justfile.
-            ("crates/x/AGENT\u017f.md", "100644", False),
-            ("ju\ufb06file", "100644", False),
+            ("crates/x/AGENT\u017f.md", new, False),
+            ("ju\ufb06file", new, False),
             # A link in place of a directory of settings, and one that looks like code.
-            (".cursor", "120000", False),
-            ("src/a.rs", "120000", False),
-            ("src/a.rs", "100755", False),
-            ("extra2", "160000", False),
-            # Tools that nobody has thought of.
-            ("crates/x/.cursor/rules/a.mdc", "100644", False),
-            ("src/.hidden/a.rs", "100644", False),
-            ("GNUmakefile", "100644", False),
-            ("tests/conftest.py", "100644", False),
-            ("build/git_info.rs", "100644", False),
-            ("docs/a.md\n", "100644", False),
+            (".cursor", "000000 120000", False),
+            ("src/a.rs", "100644 120000", False),
+            ("src/a.rs", "100644 100755", False),
+            ("extra2", "000000 160000", False),
+            # Tools and agents look for such files in any directory, under names that nobody can list.
+            ("src/GEMINI.md", new, False),
+            ("docs/AGENT.md", new, False),
+            ("docs/llms.txt", new, False),
+            ("docs/package.json", new, False),
+            ("src/rust-toolchain.toml", new, False),
+            ("src/rustfmt.toml", new, False),
+            ("tests/pyproject.toml", new, False),
+            ("tests/a.yaml", new, False),
+            ("crates/x/.cursor/rules/a.mdc", same, False),
+            ("src/.hidden/a.rs", same, False),
+            ("GNUmakefile", same, False),
+            ("tests/conftest.py", same, False),
+            ("build/git_info.rs", same, False),
+            ("docs/a.svg\n", same, False),
         ):
-            with self.subTest(path=path, mode=mode):
-                expect(not queue["sensitive"](raw_changes(path, mode=mode)), ordinary)
+            with self.subTest(path=path, modes=modes):
+                expect(not queue["sensitive"](raw_changes(path, modes=modes)), ordinary)
 
     def test_text_of_the_warnings(self) -> None:
         """Each sensitive file gets a conversation, or each kind of them when there are many."""
