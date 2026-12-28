@@ -54,6 +54,7 @@ Environment:
 import argparse
 import fnmatch
 import functools
+import hashlib
 import json
 import math
 import os
@@ -70,7 +71,7 @@ from typing import Any, Protocol
 from urllib.parse import quote
 
 from lib.cmd import UTF8, output, warn
-from lib.git import GitError, changed_files, checked_git, content, fields, is_ancestor
+from lib.git import GitError, changed_files, checked_git, content, env, fields, is_ancestor
 from lib.merge import route
 from lib.merge.route import RELEASE, destinations, manifest_line, pair_branch
 
@@ -109,7 +110,18 @@ LEFT_COMMENT = "This pull request left the merge queue"
 # A check that runs with each pull request, and so for one of an outsider only after a maintainer has approved its
 # workflows. GitHub asks for that again after each push.
 APPROVED: Key = ("PR / Policy", 15368)
+# The files that workflows run or that decide what they do. A fork may change them only once somebody with write access has
+# looked at exactly these changes and added the label.
+AUTOMATION = (".github/*", "build/ci/*", "scripts/*", "contrib/*", "justfile", "build.rs")
+AUTOMATION_LABEL = "queue: automation reviewed"
+# Begins the comment that records the reviewed changes, which only counts from the app of the queue.
+REVIEWED_MARK = "<!-- merge queue: reviewed automation "
+APP = "test-mns"
+PLAIN_PATH = re.compile(r"[\w./+-]+", re.ASCII)
+LISTED_FILES = 20
 FORK_ADVICE = "Bring the branch up to date, with a new version if the change needs one, or ask the author to."
+BACK = "Enable auto-merge again, which puts this pull request back into the queue."
+UPDATED_NOTE = "Other checks are still running. This list is updated when they finish."
 UPDATE_ADVICE = "Merge the target branch into the branch of this pull request, solve the problem there, and push."
 
 # How long the checks may take before the pull request gives up its place, and a review before a person is told.
@@ -197,12 +209,13 @@ LABELED = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT], first: 100, after: $endCursor) {
+      timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT], first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
           __typename
           ... on LabeledEvent { createdAt label { name } actor { __typename login } }
           ... on UnlabeledEvent { createdAt label { name } actor { __typename login } }
+          ... on HeadRefForcePushedEvent { createdAt }
         }
       }
     }
@@ -274,6 +287,10 @@ class PullRequest:
     """Whether a person knows that the review is late."""
     accepted: datetime = LONG_AGO
     """When the label that accepts a performance regression was last added or removed."""
+    automation: tuple[str, ...] = ()
+    """The files of the automation that a fork changes and nobody has reviewed."""
+    reviewed: str = ""
+    """The hash of such changes that somebody has just reviewed, which is not recorded yet."""
 
     @property
     def step(self) -> str:
@@ -324,6 +341,8 @@ class Step:
     """The names of the checks that the reason is about, and their pages, which a comment lists."""
     actions: tuple[str, ...] = ()
     """What a person can do about it, one of which is enough."""
+    running: bool = False
+    """Whether other checks still run, so that the list can grow."""
 
     def __str__(self) -> str:
         """Return the reason in one line, for the log."""
@@ -334,6 +353,8 @@ class Step:
         reason = f"{self.reason[0].upper()}{self.reason[1:]}"
         items = [f"* [{name}]({url})" if url else f"* {name}" for name, url in self.checks]
         reasons = [f"**{reason}:**", "", *items] if items else [f"**Reason:** {reason}."]
+        if self.running:
+            reasons += ["", UPDATED_NOTE]
         first = self.actions or ("Solve the problem above.",)
         # Several ways to solve it are nested under one step.
         solve = [f"1. {first[0]}"] if len(first) == 1 else ["1. Do one of these:", *(f"   * {way}" for way in first)]
@@ -438,10 +459,33 @@ def next_step(pr: PullRequest, repository: Repository, required: frozenset[Key],
         return Step(Kind.LEAVE, "it has unresolved review threads", actions=("Resolve the review threads.",))
     return (
         branch
+        or automation_step(pr)
         or failure_step(pr, required - {REVIEW}, now)
         or checks_step(pr, required - {REVIEW}, now)
         or review_step(pr, now)
         or accept_step(pr, required - {REVIEW}, now)
+    )
+
+
+def approved(pr: PullRequest) -> bool:
+    """Tell whether a maintainer has let the checks of this commit run, which GitHub asks for with each push of an outsider."""
+    return APPROVED in pr.checks and pr.checks[APPROVED].conclusion == "SUCCESS"
+
+
+def automation_step(pr: PullRequest) -> Step | None:
+    """Return the step for a fork that changes the automation without a review of these changes, or None."""
+    # Before the approval, it waits like any other pull request of an outsider.
+    if not pr.automation or not approved(pr):
+        return None
+    # The author chooses the names, so an unusual one must not get into the comment.
+    names = [f"`{path}`" if PLAIN_PATH.fullmatch(path) else "a file with an unusual name" for path in pr.automation]
+    if len(names) > LISTED_FILES:
+        names = [*names[:LISTED_FILES], f"and {len(names) - LISTED_FILES} more"]
+    return Step(
+        Kind.LEAVE,
+        "it changes files that the automation runs",
+        tuple((name, "") for name in names),
+        (f"Review the changes of these files, then add the label `{AUTOMATION_LABEL}`.",),
     )
 
 
@@ -458,7 +502,8 @@ def failure_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> St
         actions = ["Push a fix.", "Rerun the failed jobs, if the failure has nothing to do with the change."]
         if GATE in failed:
             actions.append(f"If the slowdown is intended, add the label `{ACCEPTANCE_LABEL}`. It starts the gate again.")
-        return Step(Kind.LEAVE, "these checks failed", links(pr, failed), tuple(actions))
+        running = any(key not in known or not known[key].conclusion for key in required)
+        return Step(Kind.LEAVE, "these checks failed", links(pr, failed), tuple(actions), running)
     if not pr.step or pr.status is None:
         return None
     cancelled = {key: check for key, check in known.items() if check.conclusion == "CANCELLED"}
@@ -502,7 +547,7 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
     if not pr.step or pr.status is None:
         # The checks of the queue can reach the secrets of the repository. Auto-merge alone does not show that somebody has
         # looked at this commit, because it can stay enabled when an outsider pushes.
-        if pr.fork and (APPROVED not in pr.checks or pr.checks[APPROVED].conclusion != "SUCCESS"):
+        if pr.fork and not approved(pr):
             return Step(Kind.PARK, "a maintainer has to approve the workflows of this commit, or they still run")
         return Step(Kind.START_CHECKS, "it is up to date")
     if not (waiting := unfinished(pr, required)):
@@ -710,6 +755,22 @@ def with_version(tree: str, version: str) -> str:
     return with_files(tree, files)
 
 
+def change_hash(base: str, head: str, files: Iterable[str]) -> str:
+    """Return a hash of how some files change, which stays the same when a rebase or a merge moves the change.
+
+    It leaves out the line numbers and the names of the blobs, but keeps the whitespace, which can change the meaning.
+    """
+    args = ["git", "--literal-pathspecs", "-c", "diff.noprefix=false", "diff", "--no-ext-diff", "--no-textconv"]
+    args += ["--no-renames", "--no-color", "--binary", "--full-index", "--unified=3", "--diff-algorithm=myers", base, head]
+    proc = subprocess.run([*args, "--", *files], check=False, stdout=subprocess.PIPE, env=env())
+    if proc.returncode != 0:
+        msg = f"`git diff` failed for {base} and {head}"
+        raise GitError(msg)
+    # In a text diff, each line of a file begins with a space, a plus or a minus.
+    lines = (b"@@" if line.startswith(b"@@ ") else line for line in proc.stdout.split(b"\n") if not line.startswith(b"index "))
+    return hashlib.sha256(b"\n".join(lines)).hexdigest()
+
+
 def with_files(tree: str, files: dict[str, str]) -> str:
     """Return a tree in which files of its top directory have another content."""
     entries = []
@@ -792,7 +853,8 @@ class GitHub:
         pages = self.query(THREADS, "-F", f"number={pr.number}")
         threads = [thread for page in pages for thread in page["pullRequest"]["reviewThreads"]["nodes"]]
         pages = self.query(LABELED, "-F", f"number={pr.number}")
-        events = [event for page in pages for event in page["pullRequest"]["timelineItems"]["nodes"]]
+        timeline = [event for page in pages for event in page["pullRequest"]["timelineItems"]["nodes"]]
+        events = [event for event in timeline if "label" in event]
         times = [datetime.fromisoformat(e["createdAt"]) for e in events if e["label"]["name"] == ACCEPTANCE_LABEL]
         accepted = max(times, default=LONG_AGO)
         checks = latest(runs)
@@ -804,21 +866,47 @@ class GitHub:
             checks=checks,
             accepted=accepted,
             open_threads=any(not thread["isResolved"] for thread in threads),
-            unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.may_skip(events)),
+            unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.added(events, SKIP_LABEL) is not None),
+            **(self.automation(pr, runs, timeline) if pr.fork else {}),
         )
 
-    def may_skip(self, events: Iterable[dict[str, Any]]) -> bool:
-        """Tell whether a person who may write to the repository has decided to do without a review."""
-        actors = [
-            event["actor"] or {}
-            for event in events
-            if event["__typename"] == "LabeledEvent" and event["label"]["name"] == SKIP_LABEL
-        ]
+    def automation(
+        self, pr: PullRequest, runs: Iterable[dict[str, Any]], timeline: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Return the changes of the automation in a fork that need a review, or that have just had one."""
+        base = checked_git("merge-base", self.fetch(pr), pr.head).strip()
+        changed = changed_files(base, pr.head)
+        files = sorted(path for path in changed if any(fnmatch.fnmatchcase(path, pattern) for pattern in AUTOMATION))
+        if not files:
+            return {}
+        unreviewed = {"automation": tuple(files)}
+        if AUTOMATION_LABEL not in pr.labels:
+            return unreviewed
+        digest = change_hash(base, pr.head, files)
+        comments = [comment for page in self.pages(f"issues/{pr.number}/comments?per_page=100") for comment in page]
+        # Comments of other apps can quote the author.
+        if any(
+            (comment["user"] or {}).get("login") == f"{APP}[bot]" and comment["body"].startswith(f"{REVIEWED_MARK}{digest} ")
+            for comment in comments
+        ):
+            return {}
+        added = self.added([event for event in timeline if "label" in event], AUTOMATION_LABEL)
+        # The label must be newer than the approval of this commit, and than any force push, which can bring an older
+        # commit back. Otherwise it can belong to other changes. A check that runs again does not change that.
+        started = [run["started_at"] for run in runs if (run["name"], run["app"]["id"]) == APPROVED and run["started_at"]]
+        pushed = [event["createdAt"] for event in timeline if event["__typename"] == "HeadRefForcePushedEvent"]
+        if added and started and added > max(map(datetime.fromisoformat, [min(started), *pushed])):
+            return {"automation": (), "reviewed": f"{digest} {' '.join(files)}"}
+        return unreviewed
+
+    def added(self, events: Iterable[dict[str, Any]], label: str) -> datetime | None:
+        """Return when a label was last added, or None unless a person who may write to the repository did it."""
+        found = [event for event in events if event["__typename"] == "LabeledEvent" and event["label"]["name"] == label]
         # Also roles without write access can add a label. The app itself must never decide this.
-        if not actors or actors[-1].get("__typename") != "User":
-            return False
-        permission = self.read(f"collaborators/{actors[-1]['login']}/permission")["permission"]
-        return permission in {"admin", "write"}
+        if not found or (found[-1]["actor"] or {}).get("__typename") != "User":
+            return None
+        permission = self.read(f"collaborators/{found[-1]['actor']['login']}/permission")["permission"]
+        return datetime.fromisoformat(found[-1]["createdAt"]) if permission in {"admin", "write"} else None
 
     def required(self, branch: str) -> frozenset[Key]:
         """Return the checks that the rulesets of a branch require, without the status of the queue."""
@@ -986,6 +1074,8 @@ class GitHub:
         required = self.required(pr.target) - {REVIEW}
         if not self.unchanged(pr):
             return
+        if pr.reviewed:
+            self.record_review(pr)
         if any(key not in pr.checks or pr.checks[key].conclusion == "CANCELLED" for key in required):
             self.start_branch(pr)
         # The status comes last, so that a run that is interrupted before it starts the checks again.
@@ -1021,6 +1111,28 @@ class GitHub:
                 print(f"deleting {ref}")
                 checked_git("push", "--quiet", f"--force-with-lease={ref}:{head}", "origin", f":{ref}")
 
+    def record_review(self, pr: PullRequest) -> None:
+        """Record which changes of the automation were reviewed, so that they need no other review while they stay so."""
+        digest, *files = pr.reviewed.split(" ")
+        names = "\n".join(f"* `{path}`" for path in files if PLAIN_PATH.fullmatch(path))
+        text = "The label stays valid until the pull request changes these files in another way."
+        body = f"{REVIEWED_MARK}{digest} -->\n✅ **Changes of the automation reviewed**\n\n{names}\n\n{text}"
+        self.write(f"issues/{pr.number}/comments", "-f", f"body={body}")
+
+    def refresh(self, pr: PullRequest, required: frozenset[Key], now: datetime) -> None:
+        """Bring the list of failed checks up to date in the comment about a pull request that has left the queue."""
+        if pr.status is None:
+            return
+        since = pr.status.since.strftime("%Y-%m-%dT%H:%M:%SZ")
+        for comment in (item for page in self.pages(f"issues/{pr.number}/comments?per_page=100&since={since}") for item in page):
+            own = (comment["user"] or {}).get("login") == f"{APP}[bot]"
+            if not own or LEFT_COMMENT not in comment["body"] or UPDATED_NOTE not in comment["body"]:
+                continue
+            step = failure_step(self.details(pr), required - {REVIEW}, now)
+            # A check that has passed in the meantime was started again, which the comment does not tell about.
+            if step and step.checks and (text := step.comment(BACK)) != comment["body"]:
+                self.write(f"issues/comments/{comment['id']}", "--method", "PATCH", "-f", f"body={text}")
+
     def start_review(self, pr: PullRequest) -> None:
         """Start the review, unless it already runs."""
         review = pr.checks.get(REVIEW)
@@ -1055,7 +1167,7 @@ class GitHub:
         """
         if not self.unchanged(pr):
             return True
-        text = step.comment("Enable auto-merge again, which puts this pull request back into the queue.")
+        text = step.comment(BACK)
         if pr.step == LEFT and pr.status:
             # The run that has set the status knew the reason, so its comment stays the only one.
             self.comment(pr, text, LEFT_COMMENT, pr.status.since)
@@ -1073,7 +1185,8 @@ class GitHub:
 
     def take_out(self, pr: PullRequest) -> bool:
         """Remove what keeps a pull request in the queue, and return that it is no longer there."""
-        self.remove_labels(pr, REVIEW_LABEL)
+        # The label for the automation goes only when it does not belong to the changes any more.
+        self.remove_labels(pr, REVIEW_LABEL, *([AUTOMATION_LABEL] if pr.automation else []))
         self.disable_auto_merge(pr)
         return False
 
@@ -1249,10 +1362,14 @@ def main() -> int:
     # Until the queues are known, one of them may hold a pull request.
     report(waiting=True)
     try:
-        repository = GitHub(args.repo, pairs)
-        result = advance(repository, args.branches, dry_run=args.dry_run, now=datetime.now(UTC))
+        repository, now = GitHub(args.repo, pairs), datetime.now(UTC)
+        result = advance(repository, args.branches, dry_run=args.dry_run, now=now)
         if not args.dry_run:
-            repository.clean(repository.pull_requests())
+            prs = repository.pull_requests()
+            for pr in prs:
+                if pr.step == LEFT and not pr.queued and pr.status and now - pr.status.since < STEP_LIMIT:
+                    repository.refresh(pr, repository.required(pr.target), now)
+            repository.clean(prs)
     except (GitError, QueueError) as error:
         warn(f"❌ {error}")
         return 1
