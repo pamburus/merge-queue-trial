@@ -234,9 +234,10 @@ def git(*args: str) -> bytes:
 
 def changed_paths(base: str, head: str) -> tuple[list[str], bool] | None:
     """Compare the tested merge tree with its first parent after checking the event's revisions."""
-    parents = git("rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()[1:]
-    if parents != [base, head]:
-        return None
+    if head:
+        parents = git("rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()[1:]
+        if parents != [base, head]:
+            return None
     # Raw diff records include both file modes. Disabling rename detection gives both paths as separate records.
     raw = git("diff", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", "--raw", "-z", base, "HEAD", "--")
     fields = raw.split(b"\0")[:-1]
@@ -320,10 +321,22 @@ def changed_groups(base: str, head: str) -> set[str] | None:
     return affected
 
 
+def queue_target() -> str | None:
+    """Fetch the target of a pull request on the branch of the merge queue, and return its commit."""
+    ref = os.environ.get("GITHUB_REF", "")
+    if not ref.startswith("refs/heads/queue/"):
+        return None
+    target = ref.removeprefix("refs/heads/queue/").rpartition("/")[0]
+    git("fetch", "--quiet", "--no-tags", "--depth=1", "origin", f"refs/heads/{target}")
+    return git("rev-parse", "FETCH_HEAD").decode("ascii").strip()
+
+
 def main() -> None:
     """Report input changes for each group when the diff is available."""
     try:
-        affected = changed_groups(os.environ["PR_BASE"], os.environ["PR_HEAD"])
+        # The queue starts the checks only on a branch that is up to date, so its target is what it changes.
+        target = queue_target()
+        affected = changed_groups(*((target, "") if target else (os.environ["PR_BASE"], os.environ["PR_HEAD"])))
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError):
         affected = None
     if affected is None:

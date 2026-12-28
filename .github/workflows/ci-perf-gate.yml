@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [develop, stable, release/*]
+    branches: [develop, stable, release/*, "queue/**"]
   # Include PRs to master that will be retargeted to develop.
   pull_request:
-    branches: [master, develop, stable, release/*]
+    branches: [master]
     types: [opened, reopened, synchronize, labeled, unlabeled, edited]
 
 permissions:
@@ -26,6 +26,8 @@ jobs:
   perf-gate:
     name: Performance / Gate
     env:
+      # On the branch of the merge queue, its last part is the number of the pull request.
+      QUEUED: ${{ startsWith(github.ref, 'refs/heads/queue/') }}
       EVALUATE: >-
         ${{ github.event_name == 'push' ||
         contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) ||
@@ -126,7 +128,7 @@ jobs:
 
       - name: Detect changed inputs
         id: inputs
-        if: steps.verdict.outputs.reuse != 'true' && github.event_name == 'pull_request'
+        if: steps.verdict.outputs.reuse != 'true' && (github.event_name == 'pull_request' || env.QUEUED == 'true')
         continue-on-error: true
         timeout-minutes: 5
         uses: ./.github/actions/ci-inputs
@@ -159,6 +161,10 @@ jobs:
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+          elif [[ "$QUEUED" == true ]]; then
+            target="${GITHUB_REF#refs/heads/queue/}"
+            git fetch --quiet --no-tags --unshallow origin "$GITHUB_REF" "+refs/heads/${target%/*}:refs/remotes/origin/base"
+            echo "sha=$(git merge-base HEAD refs/remotes/origin/base)" >> "$GITHUB_OUTPUT"
           else
             mkdir -p target/perf-gate
             cp target/release/hl "target/perf-gate/hl-$GITHUB_SHA"
@@ -179,7 +185,7 @@ jobs:
       # image are usually recent enough, they are updated only when downloading from them fails.
       - name: Install valgrind
         if: &run_pr_performance >-
-          steps.verdict.outputs.reuse != 'true' && github.event_name == 'pull_request' && steps.inputs.outputs.changed-performance != 'false'
+          steps.verdict.outputs.reuse != 'true' && (github.event_name == 'pull_request' || env.QUEUED == 'true') && steps.inputs.outputs.changed-performance != 'false'
         working-directory: ${{ runner.temp }}
         run: |
           apt-get download -q valgrind || { sudo apt-get update -q && apt-get download -q valgrind; }
@@ -187,7 +193,7 @@ jobs:
 
       - name: Install uv if the input detector failed
         if: >-
-          steps.verdict.outputs.reuse != 'true' && github.event_name == 'pull_request' && steps.inputs.outcome != 'success'
+          steps.verdict.outputs.reuse != 'true' && (github.event_name == 'pull_request' || env.QUEUED == 'true') && steps.inputs.outcome != 'success'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
@@ -199,8 +205,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ steps.base.outputs.sha }}
           PR: ${{ github.event.pull_request.number }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          PR="${PR:-${GITHUB_REF##*/}}"
           # The label is read here rather than from the event, so that re-running the job after adding it takes effect.
           set --
           labels=$(gh pr view "$PR" --json labels -q '.labels[].name')
@@ -218,12 +225,13 @@ jobs:
       - name: Report instruction counts
         if: >-
           !cancelled() &&
-          github.event_name == 'pull_request' && hashFiles('perf-gate.md') != ''
+          (github.event_name == 'pull_request' || env.QUEUED == 'true') && hashFiles('perf-gate.md') != ''
         env:
           PR: ${{ github.event.pull_request.number }}
           MODE: ${{ steps.compare.outputs.mode }}
           BASE: ${{ steps.base.outputs.sha }}
         run: |
+          PR="${PR:-${GITHUB_REF##*/}}"
           cat perf-gate.md >> "$GITHUB_STEP_SUMMARY"
           mkdir perf-gate-report
           cp perf-gate.md perf-gate-report/

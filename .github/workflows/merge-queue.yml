@@ -34,10 +34,12 @@ jobs:
     name: Advance
     if: >-
       (github.event_name != 'workflow_run' ||
-      (github.event.action == 'completed' && github.event.workflow_run.event == 'pull_request' &&
+      (github.event.action == 'completed' && (github.event.workflow_run.event == 'pull_request' ||
+      startsWith(github.event.workflow_run.head_branch, 'queue/')) &&
       (github.event.workflow_run.name != 'Issue Resolution Signal' ||
       github.event.workflow_run.display_title == 'Auto-merge enabled')) ||
-      (github.event.action == 'requested' && github.event.workflow_run.event == 'push')) &&
+      (github.event.action == 'requested' && github.event.workflow_run.event == 'push' &&
+      !startsWith(github.event.workflow_run.head_branch, 'queue/'))) &&
       (github.event_name != 'check_run' ||
       contains(fromJSON('["codecov", "coderabbitai"]'), github.event.check_run.app.slug))
     runs-on: ubuntu-26.04

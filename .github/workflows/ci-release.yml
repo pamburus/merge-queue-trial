@@ -1,8 +1,10 @@
 name: Release Rehearsal
 
 on:
+  push:
+    branches: ["queue/**"]
   pull_request:
-    branches: [master, develop, stable, release/**]
+    branches: [master]
 
 permissions:
   contents: read
