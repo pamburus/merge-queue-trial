@@ -10,6 +10,7 @@ fn main() {
 }
 
 fn fibonacci(n: u32) -> u64 {
+    // The first two numbers are 0 and 1.
     if n < 2 {
         return n.into();
     }
