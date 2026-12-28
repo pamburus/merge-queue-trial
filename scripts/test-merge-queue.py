@@ -19,7 +19,7 @@ from itertools import count, product
 from pathlib import Path
 from typing import Any, ClassVar, override
 from unittest import TestCase, main
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
 import yaml
@@ -30,7 +30,7 @@ queue = runpy.run_path(str(SCRIPTS / "merge-queue.py"))
 Check, GitHub, Kind, PullRequest, Status = (
     queue[name] for name in ("Check", "GitHub", "Kind", "PullRequest", "Status")
 )
-CHECKS, REVIEW, SKIP = queue["CHECKS_LABEL"], queue["REVIEW_LABEL"], queue["SKIP_LABEL"]
+REVIEW, SKIP = queue["REVIEW_LABEL"], queue["SKIP_LABEL"]
 REVIEW_CHECK = queue["REVIEW"]
 PAIRS = json.loads(queue["PAIRS"].read_text(encoding="utf-8"))
 
@@ -76,6 +76,94 @@ def expect(actual: object, expected: object) -> None:
         raise AssertionError(message)
 
 
+def conversation(*reviews: dict[str, Any], opinions: tuple[Any, ...] = (), threads: tuple[Any, ...] = ()) -> Any:  # noqa: ANN401 - a response of GitHub
+    """Return the reviews of a pull request in the form of a response of GitHub."""
+    return {
+        "id": "PR1",
+        "latestOpinionatedReviews": {"nodes": list(opinions)},
+        "reviews": {"nodes": list(reviews)},
+        "reviewThreads": {"nodes": list(threads)},
+    }
+
+
+def next_steps(
+    prs: list[Any],
+    *,
+    runs: tuple[tuple[tuple[str, int], str, int], ...] = (),
+    events: tuple[tuple[str, int], ...] = (),
+) -> list[tuple[int, str]]:
+    """Return the steps that the queue takes for pull requests, from what GitHub reports.
+
+    Each has the same check runs and labels that the owner has added, all with their minutes ago.
+    """
+
+    def ago(minutes: int) -> str:
+        return (NOW - timedelta(minutes=minutes)).isoformat()
+
+    checks = [
+        {
+            "name": name,
+            "app": {"id": app},
+            "conclusion": conclusion,
+            "output": {"title": None},
+            "started_at": ago(minutes),
+            "completed_at": ago(minutes),
+        }
+        for (name, app), conclusion, minutes in runs
+    ]
+    owner = {"__typename": "User", "login": "owner"}
+    labeled = [
+        {"__typename": "LabeledEvent", "label": {"name": label}, "actor": owner, "createdAt": ago(minutes)}
+        for label, minutes in events
+    ]
+    page = {"pullRequest": conversation() | {"timelineItems": {"nodes": labeled}}}
+    github = GitHub("o/r", PAIRS)
+    steps: list[tuple[int, str]] = []
+
+    def pages(path: str) -> list[Any]:
+        return [{"check_runs": checks} if "check-runs" in path else []]
+
+    def take(pr: Any, step: Any) -> bool:  # noqa: ANN401 - the classes are from the script
+        steps.append((pr.number, step.kind.name))
+        return step.kind is not Kind.LEAVE
+
+    with (
+        patch.object(github, "pull_requests", return_value=prs),
+        patch.object(github, "required", return_value=REQUIRED | {queue["GATE"]}),
+        patch.object(github, "outdated", return_value=None),
+        patch.object(github, "query", return_value=[page]),
+        patch.object(github, "pages", side_effect=pages),
+        patch.object(github, "clean"),
+        patch.object(github, "take", side_effect=take),
+        patch("builtins.print"),
+    ):
+        queue["advance"](github, ["stable"], dry_run=False, now=NOW)
+    return steps
+
+
+WARNING_CALLS = ("START_WARNING", "ADD_WARNING", "SUBMIT_WARNING", "DELETE_WARNING", "RESOLVE", "UNRESOLVE")
+
+
+def warning(head: str, **changes: Any) -> dict[str, Any]:  # noqa: ANN401 - as in the response of GitHub
+    """Return a review with warnings of the queue about a head."""
+    author = {"__typename": "Bot", "login": "test-mns"}
+    body = f"Look.\n\n{queue['WARNING_MARK']}"
+    return {"id": "R1", "state": "COMMENTED", "body": body, "author": author, "commit": {"oid": head}} | changes
+
+
+def thread(name: str, *, by: str | None = None, review: str = "R1") -> dict[str, Any]:
+    """Return a conversation of a review, and maybe who has resolved it."""
+    comments = {"nodes": [{"pullRequestReview": {"id": review}}]}
+    return {"id": name, "isResolved": bool(by), "resolvedBy": by and {"login": by}, "comments": comments}
+
+
+def queue_view(github: Any, pr: Any) -> str:  # noqa: ANN401 - the classes are from the script
+    """Return what the queue makes of the warnings about a pull request."""
+    with patch.object(github, "pages", return_value=[]):
+        found = github.details(pr, NOW)
+    return f"warned={found.warned} open={found.open_threads}"
+
+
 @dataclass
 class FakeRepository:
     """Holds pull requests and records the steps that the queue takes."""
@@ -88,6 +176,8 @@ class FakeRepository:
     changed: int = 0
     """The number of a pull request that changes just before its step."""
     taken: list[tuple[int, str]] = field(default_factory=list)
+    tidied: list[str] = field(default_factory=list)
+    """What was brought up to date or cleaned at the end."""
 
     def pull_requests(self) -> list[Any]:
         """Return the open pull requests."""
@@ -101,8 +191,9 @@ class FakeRepository:
         """Return why every pull request needs an update."""
         return self.reason
 
-    def details(self, pr: Any) -> Any:  # noqa: ANN401 - the class is from the script
+    def details(self, pr: Any, now: datetime) -> Any:  # noqa: ANN401 - the class is from the script
         """Return a pull request, which has its checks already."""
+        expect(now, NOW)
         return pr
 
     def route(self, branch: str) -> list[str]:
@@ -118,6 +209,23 @@ class FakeRepository:
             raise queue["QueueError"]
         self.taken.append((pr.number, step.kind.name))
         return pr.number == self.changed or step.kind not in {Kind.LEAVE, Kind.DROP}
+
+    def warn_about(self, pr: Any) -> None:  # noqa: ANN401 - the class is from the script
+        """Record the warnings about a fork."""
+        if pr.number == self.broken:
+            raise queue["QueueError"]
+        self.tidied.append(f"warn {pr.number}")
+
+    def refresh(self, pr: Any, now: datetime) -> None:  # noqa: ANN401 - the class is from the script
+        """Record the update of a comment."""
+        expect(now, NOW)
+        if pr.number == self.broken:
+            raise queue["QueueError"]
+        self.tidied.append(f"refresh {pr.number}")
+
+    def clean(self, prs: list[Any]) -> None:
+        """Record the cleaning."""
+        self.tidied.append(f"clean {len(prs)}")
 
 
 class StepTest(TestCase):
@@ -185,7 +293,9 @@ class StepTest(TestCase):
             ("LEAVE", 60, {LINT: lint, BUILD: Check("CANCELLED", queue["NEVER"], "", ago(40))}),
             ("WAIT", 60, {LINT: lint, BUILD: Check("CANCELLED", ago(50), "", ago(5))}),
             ("WAIT", 60, {LINT: Check(""), BUILD: cancelled}),
-            ("WAIT", 60, {LINT: Check("SUCCESS", ago(30), "", ago(20)), BUILD: cancelled}),
+            ("WAIT", 60, {LINT: Check("SUCCESS", ago(30), "", ago(10)), BUILD: cancelled}),
+            # Another check that has started later is no sign of a newer run, because the jobs of one run start in turn.
+            ("LEAVE", 60, {LINT: Check("SUCCESS", ago(30), "", ago(20)), BUILD: cancelled}),
             # It was cancelled before the queue has started the checks.
             ("WAIT", 5, {LINT: lint, BUILD: cancelled}),
         ):
@@ -234,6 +344,33 @@ class StepTest(TestCase):
     def test_accepted_but_not_merged(self) -> None:
         """A pull request that auto-merge cannot merge does not hold up the queue forever."""
         self.check("LEAVE", status=status("ACCEPTED", 40), checks=REVIEWED)
+
+    def test_acceptance_of_a_regression(self) -> None:
+        """A gate that has to run again because of its label is waited for, whatever its result was before."""
+        gate = queue["GATE"]
+        for conclusion, kind in (("", "WAIT"), ("SUCCESS", "START_REVIEW"), ("FAILURE", "LEAVE")):
+            with self.subTest(conclusion):
+                pr = pull_request(status=status("CHECKING"), checks=PASSED | {gate: Check(conclusion)})
+                step = queue["next_step"](pr, FakeRepository(), REQUIRED | {gate}, NOW)
+                expect(step.kind, Kind[kind])
+                expect("perf-regression-accepted" in step.comment(), conclusion == "FAILURE")
+
+    def test_fork(self) -> None:
+        """The checks of a fork wait for the approval of its workflows, and it leaves without one of its last commit."""
+        ready = {queue["APPROVED"]: Check("SUCCESS")}
+        for checks in ({}, {queue["APPROVED"]: Check("")}, {queue["APPROVED"]: Check("FAILURE")}):
+            with self.subTest(checks=checks):
+                self.check("PARK", fork=True, checks=checks, approved=True)
+        self.check("LEAVE", fork=True, checks=ready)
+        self.check("PARK", fork=True, checks=ready, approved=True, warned=False)
+        self.check("START_CHECKS", fork=True, checks=ready, approved=True)
+        # Also when somebody takes the approval back later.
+        self.check("LEAVE", fork=True, checks=REVIEWED | ready, status=ACCEPTED)
+        self.check("START_CHECKS", checks={})
+        # Nothing starts a cancelled check again.
+        for minutes, step in ((5, "PARK"), (20, "LEAVE")):
+            cancelled = Check("CANCELLED", ended=NOW - timedelta(minutes=minutes))
+            self.check(step, fork=True, checks={queue["APPROVED"]: cancelled}, approved=True)
 
     def test_entering_again(self) -> None:
         """A pull request starts from the first step when auto-merge was enabled after its last one."""
@@ -314,7 +451,7 @@ class StepTest(TestCase):
             "isCrossRepository": False,
             "autoMergeRequest": None,
             "labels": {"nodes": []},
-            "commits": {"nodes": [{"commit": {"status": None}}]},
+            "commits": {"nodes": []},
         }
         for kind, login, expected in (("Bot", "renovate", True), ("Bot", "agent", False), ("User", "renovate", False)):
             with self.subTest(kind=kind, login=login):
@@ -323,6 +460,72 @@ class StepTest(TestCase):
         # Neither a pull request without commits nor one whose repository is gone stops the queues.
         bare = queue["parse"](node | {"author": None, "headRepository": None, "commits": {"nodes": []}})
         expect(bare.status, None)
+
+
+class CommentTest(TestCase):
+    """Check what the comment about a pull request that leaves says."""
+
+    @staticmethod
+    def comment(**changes: Any) -> str:  # noqa: ANN401 - as pull_request
+        """Return the comment for the next step of a pull request."""
+        return str(queue["next_step"](pull_request(**changes), FakeRepository(), REQUIRED, NOW).comment("Come back."))
+
+    def test_failed_checks(self) -> None:
+        """Each failed check is a link to its page, and the comment tells whether the list can grow."""
+        failed = {LINT: Check("FAILURE", url="https://example.test/lint"), BUILD: Check("TIMED_OUT")}
+        text = self.comment(checks=failed)
+        expect(
+            text.startswith(f"> [!CAUTION]\n> **{queue['LEFT_COMMENT']}**\n\n**These checks failed:**\n\n"),
+            expected=True,
+        )
+        expect("\n* Build\n* [Lint](https://example.test/lint)\n" in text, expected=True)
+        expect(text.endswith("\n2. Come back."), expected=True)
+        note = queue["UPDATED_NOTE"]
+        expect(note in text, expected=False)
+        # A check that is missing was maybe never started.
+        expect(note in self.comment(checks={LINT: failed[LINT]}), expected=False)
+        expect(note in self.comment(checks=failed | {LINT: Check("")}), expected=True)
+
+    def test_other_reasons(self) -> None:
+        """A reason without checks is a sentence, and comes with what to do about it."""
+        text = self.comment(open_threads=True)
+        expect("**Reason:** It has unresolved review threads." in text, expected=True)
+        expect("1. Resolve the review threads.\n2. Come back." in text, expected=True)
+
+    def test_sensitive_files(self) -> None:
+        """Files that can run code outside the program are sensitive, and ordinary code and docs are not."""
+        for path, kind in (
+            (".github/workflows/ci.yml", "workflows"),
+            (".markdownlint-cli2.mjs", "workflows"),
+            ("cliff.toml", "workflows"),
+            (".cargo/config.toml", "build"),
+            ("build.rs", "build"),
+            ("crates/heapopt/build.rs", "build"),
+            ("nix/package.nix", "build"),
+            ("Cargo.toml", "Dependencies"),
+            ("crates/heapopt/Cargo.toml", "Dependencies"),
+            ("AGENTS.md", "agents"),
+            (".vscode/tasks.json", "agents"),
+            ("src/main.rs", None),
+            ("docs/build.rs.md", None),
+        ):
+            with self.subTest(path):
+                found = [name for name, paths in queue["sensitive"]([path]).items() if paths == [path]]
+                expect([kind in name for name in found], [True] if kind else [])
+
+    def test_text_of_the_warnings(self) -> None:
+        """Each sensitive file gets a conversation, or each kind of them when there are many."""
+        few = queue["sensitive"](["Cargo.toml", "build.rs", "src/a.rs", "scripts/a.py"])
+        expect([path for path, _ in queue["warnings"](few, "URL")], ["scripts/a.py", "build.rs", "Cargo.toml"])
+        many = queue["sensitive"](["build.rs", *(f"scripts/{n:02}.py" for n in range(30))])
+        found = queue["warnings"](many, "URL")
+        expect([path for path, _ in found], ["scripts/00.py", "build.rs"])
+        expect("[`scripts/19.py`](URL#diff-" in found[0][1] and "and 10 more" in found[0][1], expected=True)
+        # The author chooses the names, so nothing but a plain name gets into the text.
+        names = ["scripts/`@someone`.py", "scripts/x\n# Title"]
+        text = queue["warning_summary"](queue["sensitive"](names), "abc", 3, "URL")
+        expect(any(part in text for part in ("@someone", "# Title")), expected=False)
+        expect("Commit: abc" in text and "Other changed files: 3." in text, expected=True)
 
 
 class ReadTest(TestCase):
@@ -384,9 +587,8 @@ class ReadTest(TestCase):
             expect("--paginate" in args, expected=True)
             if args[1] == "graphql":
                 threads = [{"nodes": [{"isResolved": resolved}]} for resolved in (True, False)]
-                return json.dumps(
-                    [{"data": {"repository": {"pullRequest": {"reviewThreads": page}}}} for page in threads]
-                )
+                found = [conversation() | {"reviewThreads": page, "timelineItems": {"nodes": []}} for page in threads]
+                return json.dumps([{"data": {"repository": {"pullRequest": page}}} for page in found])
             if "/statuses" in args[-1]:
                 creator = {"type": "Bot", "login": "codecov[bot]"}
                 item = {"created_at": "2026-12-27T10:00:00Z", "description": "No testable files", "creator": creator}
@@ -399,10 +601,44 @@ class ReadTest(TestCase):
             )
 
         with patch.dict(GitHub.take.__globals__, {"gh": pages, "app_id": {"codecov": 254}.get}):
-            pr = GitHub("o/r", PAIRS).details(pull_request())
+            pr = GitHub("o/r", PAIRS).details(pull_request(), NOW)
         expect(pr.open_threads, expected=True)
         expect(sorted(pr.checks), [BUILD, LINT, ("codecov/patch", 254)])
         expect(pr.checks["codecov/patch", 254].conclusion, "SUCCESS")
+
+    def test_last_change(self) -> None:
+        """A merge that only brings a branch up to date is no change of a pull request."""
+
+        def commit(minutes: int, parents: int) -> dict[str, object]:
+            when = (NOW - timedelta(minutes=minutes)).isoformat()
+            return {"commit": {"committedDate": when, "parents": {"totalCount": parents}, "status": None}}
+
+        node = Simulation.node(Simulated(1, Course()))
+        for commits, expected in (
+            ([commit(30, 1), commit(20, 1), commit(10, 2)], NOW - timedelta(minutes=20)),
+            ([commit(10, 2)], LONG_AGO),
+            ([], LONG_AGO),
+        ):
+            with self.subTest(commits=commits):
+                expect(queue["parse"](node | {"commits": {"nodes": commits}}).changed, expected)
+
+    def test_gate_from_before_its_label(self) -> None:
+        """A result of the gate that is older than its label counts as one that is on its way, but not for long."""
+        gate, label = queue["GATE"], queue["ACCEPTANCE_LABEL"]
+        prs = [pull_request(1, status=status("CHECKING", 60)), pull_request(2)]
+        passed = ((LINT, "success", 50), (BUILD, "success", 50))
+        for started, labeled, expected in (
+            (50, 5, ["WAIT"]),
+            (50, 12, ["WAIT"]),
+            # It has not started again, so those behind it can go on.
+            (50, 20, ["LEAVE", "START_CHECKS"]),
+            (1, 5, ["START_REVIEW"]),
+            (50, None, ["START_REVIEW"]),
+        ):
+            with self.subTest(started=started, labeled=labeled):
+                events = ((label, labeled),) if labeled else ()
+                steps = next_steps(prs, runs=(*passed, (gate, "success", started)), events=events)
+                expect([kind for _, kind in steps], expected)
 
     def test_app_that_cannot_be_read(self) -> None:
         """Only a missing app has no id. Any other error must not make a result look missing."""
@@ -454,26 +690,33 @@ class ReadTest(TestCase):
         """Only a person with write access can decide to skip the review, and the last one to add the label counts."""
 
         def labeled(login: str, kind: str = "User", label: str = SKIP) -> dict[str, object]:
-            return {"label": {"name": label}, "actor": {"__typename": kind, "login": login}}
+            actor = {"__typename": kind, "login": login}
+            return {
+                "__typename": "LabeledEvent",
+                "createdAt": NOW.isoformat(),
+                "label": {"name": label},
+                "actor": actor,
+            }
 
         roles = {"owner": "admin", "writer": "write", "reader": "read"}
         for events, expected in (
             ([labeled("owner")], True),
             ([labeled("reader"), labeled("writer")], True),
             ([labeled("writer"), labeled("reader")], False),
-            ([labeled("reader"), labeled("owner", label=CHECKS)], False),
+            ([labeled("reader"), labeled("owner", label=REVIEW)], False),
             ([labeled("owner", kind="Bot")], False),
-            ([{"label": {"name": SKIP}, "actor": None}], False),
+            ([labeled("owner") | {"actor": None}], False),
             ([], False),
         ):
             with self.subTest(events=events):
                 github = GitHub("o/r", PAIRS)
-                page = {"pullRequest": {"timelineItems": {"nodes": events}}}
-                with (
-                    patch.object(github, "query", return_value=[page]),
-                    patch.object(github, "read", side_effect=lambda path: {"permission": roles[path.split("/")[1]]}),
-                ):
-                    expect(github.may_skip(pull_request()), expected)
+                removed = [event | {"__typename": "UnlabeledEvent", "actor": None} for event in events]
+
+                def lookup(path: str) -> dict[str, str]:
+                    return {"permission": roles[path.split("/")[-2]]}
+
+                with patch.dict(GitHub.take.__globals__, {"lookup": lookup}):
+                    expect(github.added([*events, *removed], SKIP), expected)
 
     def test_forward_merges(self) -> None:
         """Only the branches of forward merges into the target of the pull request are taken for such."""
@@ -613,6 +856,49 @@ class AdvanceTest(TestCase):
         self.check([started, merge], [(2, "START_CHECKS")])
         self.check([started, replace(merge, enabled=None)], [(1, "WAIT")])
 
+    def test_new_commit_goes_last(self) -> None:
+        """A pull request with a new commit goes behind those that were there before."""
+        prs = [pull_request(1, changed=NOW), pull_request(2), pull_request(3, enabled=NOW - timedelta(hours=1))]
+        self.check(prs, [(2, "START_CHECKS")])
+        self.check([prs[0], replace(prs[2], draft=True)], [(1, "START_CHECKS")])
+
+    def test_end_of_a_run(self) -> None:
+        """Those that have left recently get a last look, and an error with one of them holds up nothing."""
+        left = [
+            pull_request(1, enabled=None, status=status("LEFT")),
+            pull_request(2, enabled=None, status=status("LEFT", minutes=200)),
+            pull_request(3, enabled=None, status=status("CHECKING")),
+            pull_request(4, enabled=None, status=status("LEFT")),
+        ]
+        # The timer brings another try, because maybe no check is left whose end starts a run.
+        for broken, expected, fine, waiting in (
+            (0, ["refresh 1", "refresh 4", "clean 4"], True, False),
+            (1, ["refresh 4", "clean 4"], False, True),
+        ):
+            repository = FakeRepository(left, broken=broken)
+            with self.subTest(broken=broken), patch("builtins.print"):
+                result = queue["advance"](repository, ["stable"], dry_run=False, now=NOW)
+                expect((repository.tidied, result.fine, result.waiting), (expected, fine, waiting))
+                queue["advance"](repository, ["stable"], dry_run=True, now=NOW)
+                expect(repository.tidied, expected)
+
+    def test_forks_are_looked_at_first(self) -> None:
+        """All forks get their warnings, also outside a queue, and an error with one of them holds up nothing."""
+        prs = [pull_request(1, fork=True, target="master", enabled=None), pull_request(2, fork=True, draft=True)]
+        for broken, expected in ((0, ["warn 1", "warn 2", "clean 3"]), (1, ["warn 2", "clean 3"])):
+            repository = FakeRepository([*prs, pull_request(3)], broken=broken)
+            with self.subTest(broken=broken), patch("builtins.print"):
+                result = queue["advance"](repository, ["stable"], dry_run=False, now=NOW)
+            expect((repository.tidied, result.fine), (expected, not broken))
+            expect(repository.taken, [(3, "START_CHECKS")])
+
+    def test_one_that_is_back_is_left_alone(self) -> None:
+        """The comment about a pull request that somebody has put back is not updated any more."""
+        repository = FakeRepository([pull_request(1, status=status("LEFT"), enabled=NOW)])
+        with patch("builtins.print"):
+            queue["advance"](repository, ["stable"], dry_run=False, now=NOW)
+        expect(repository.tidied, ["clean 1"])
+
     def test_failed_step(self) -> None:
         """A pull request whose step fails does not hold up the others."""
         self.check([pull_request(1), pull_request(2)], [(2, "START_CHECKS")], broken=1)
@@ -642,7 +928,7 @@ class WriteTest(TestCase):
         **changes: Any,  # noqa: ANN401 - as pull_request
     ) -> list[str]:
         """Return the calls of a step that write, each shortened to its path and values, until one fails."""
-        calls = []
+        calls: list[str] = []
 
         def record(*args: str, env: dict[str, str] | None = None) -> str:
             if "graphql" in args:
@@ -659,25 +945,37 @@ class WriteTest(TestCase):
             calls.append(call)
             return ""
 
+        github = GitHub("o/r", PAIRS)
         environment = patch.dict(os.environ, {"AUTOMERGE_TOKEN": "lander"})
-        with environment, patch.dict(GitHub.take.__globals__, {"output": record}), patch("builtins.print"):
+        with (
+            environment,
+            patch.dict(GitHub.take.__globals__, {"output": record}),
+            patch.object(github, "required", return_value=REQUIRED),
+            patch.object(github, "start_branch", side_effect=lambda pr: calls.append(f"push {pr.head}")),
+            patch("builtins.print"),
+        ):
             try:
-                GitHub("o/r", PAIRS).take(pull_request(**changes), queue["Step"](Kind[step], "it is red"))
+                github.take(pull_request(**changes), queue["Step"](Kind[step], "it is red"))
             except queue["QueueError"]:
                 expect(bool(fail), expected=True)
         return calls
 
-    def test_labels_start_things_once(self) -> None:
-        """A label that is there already has started the checks, but has to go first for another review."""
+    def test_starting_things_once(self) -> None:
+        """Only missing or cancelled checks need a push, and a label has to go first for another review."""
         pending = "statuses/head1 state=pending context=PR / Queue description=#1 into stable: Waiting for the "
-        expect(self.calls("START_CHECKS"), [f"issues/1/labels labels[]={CHECKS}", f"{pending}checks"])
-        expect(self.calls("START_CHECKS", labels=frozenset({CHECKS})), [f"{pending}checks"])
-        # A check that is missing later needs the label again.
-        again = [f"issues/1/labels labels[]={CHECKS}", f"{pending}checks"]
-        remove = "issues/1/labels/queue%3A%20checks --method DELETE"
-        labeled = self.calls("START_CHECKS", labels=frozenset({CHECKS}), status=status("REVIEWING"))
-        expect(labeled, [remove, *again])
-        expect(self.calls("START_CHECKS", status=status("REVIEWING")), again)
+        # The status comes last, so that the next run starts the checks when this one could not.
+        started = ["push head1", f"{pending}checks"]
+        for checks, expected in (
+            ({}, started),
+            ({LINT: Check("SUCCESS")}, started),
+            (PASSED | {BUILD: Check("CANCELLED")}, started),
+            (PASSED | {BUILD: Check("")}, started[1:]),
+            (PASSED | {BUILD: Check("FAILURE")}, started[1:]),
+            (PASSED, started[1:]),
+        ):
+            with self.subTest(checks=checks):
+                expect(self.calls("START_CHECKS", checks=checks), expected)
+        expect(self.calls("START_CHECKS", now={"headRefOid": "newer"}), [])
         add = f"issues/1/labels labels[]={REVIEW}"
         expect(self.calls("START_REVIEW"), [f"{pending}review", add])
         expect(
@@ -709,10 +1007,10 @@ class WriteTest(TestCase):
 
     def test_leaving(self) -> None:
         """Auto-merge is disabled last, so that the next run finishes what a failed one could not."""
-        labels = frozenset({CHECKS})
-        remove, disable = "issues/1/labels/queue%3A%20checks --method DELETE", "pr merge 1 --repo o/r --disable-auto"
+        labels = frozenset({REVIEW})
+        remove, disable = "issues/1/labels/queue%3A%20review --method DELETE", "pr merge 1 --repo o/r --disable-auto"
         left, comment, *rest = self.calls("LEAVE", labels=labels)
-        expect("because it is red" in comment, expected=True)
+        expect("**Reason:** It is red." in comment, expected=True)
         expect(left, f"statuses/head1 state=failure context=PR / Queue description=#1 into stable: {queue['LEFT']}")
         expect(rest, [remove, f"{disable} as the lander"])
         for fail in ("comments", "statuses", "DELETE"):
@@ -721,7 +1019,7 @@ class WriteTest(TestCase):
         # Without the status, nothing says that it left.
         expect(self.calls("LEAVE", fail="statuses", labels=labels), [])
         # The next run writes the comment only when the one that set the status could not.
-        by_bot: dict[str, object] = {"body": comment.partition("body=")[2], "user": {"type": "Bot"}}
+        by_bot: dict[str, object] = {"body": comment.partition("body=")[2], "user": {"login": "test-mns[bot]"}}
         expect(self.calls("LEAVE", labels=labels, status=status("LEFT"), comments=[by_bot]), rest)
         late, *finished = self.calls("LEAVE", labels=labels, status=status("LEFT"))
         expect(("comments" in late, finished), (True, rest))
@@ -732,19 +1030,46 @@ class WriteTest(TestCase):
         # A comment whose run then failed is not repeated.
         for step, expected in (("LEAVE", [left, *rest]), ("DROP", rest)):
             text = next(call for call in self.calls(step, labels=labels) if "body=" in call).partition("body=")[2]
-            found: list[dict[str, object]] = [{"body": text, "user": {"type": "Bot"}}]
+            found: list[dict[str, object]] = [{"body": text, "user": {"login": "test-mns[bot]"}}]
             expect(self.calls(step, labels=labels, comments=found), expected)
             # Another reason needs another comment.
-            found[0]["body"] = text.replace("it is red", "it is blue")
+            found[0]["body"] = text.replace("It is red", "It is blue")
             expect(len(self.calls(step, labels=labels, comments=found)), len(expected) + 1)
+
+    def test_list_that_grows(self) -> None:
+        """The comment about a pull request that has left gets the checks that fail later, and only that comment."""
+        first = {LINT: Check("FAILURE"), BUILD: Check("")}
+        text = queue["next_step"](pull_request(checks=first), FakeRepository(), REQUIRED, NOW).comment(queue["BACK"])
+        ours = {"id": 7, "body": text, "user": {"login": "test-mns[bot]"}}
+        for comment, checks, expected in (
+            (ours, first | {BUILD: Check("FAILURE")}, 1),
+            (ours, first | {BUILD: Check("SUCCESS")}, 1),
+            (ours, first, 0),
+            (ours, PASSED, 0),
+            (ours | {"user": {"login": "other[bot]"}}, first | {BUILD: Check("FAILURE")}, 0),
+            (ours | {"body": text.replace(queue["UPDATED_NOTE"], "")}, first | {BUILD: Check("FAILURE")}, 0),
+        ):
+            github = GitHub("o/r", PAIRS)
+            pr = pull_request(enabled=None, status=status("LEFT"), checks=checks)
+            with (
+                self.subTest(comment=comment, checks=checks),
+                patch.object(github, "pages", return_value=[[comment]]),
+                patch.object(github, "checked", return_value=(pr, [])),
+                patch.object(github, "required", return_value=REQUIRED),
+                patch.object(github, "write") as write,
+            ):
+                github.refresh(pr, NOW)
+                expect([call.args[0] for call in write.call_args_list], ["issues/comments/7"] * expected)
+                failed = checks.get(BUILD, PASSED[BUILD]).conclusion == "FAILURE"
+                expect(any("* Build" in str(call.args) for call in write.call_args_list), bool(expected) and failed)
 
     def test_late_review(self) -> None:
         """The person who enabled auto-merge is told once, and the owner when it was a bot."""
         github = GitHub("o/r", PAIRS)
-        mark = {"body": queue["DELAYED_MARK"], "user": {"type": "Bot"}}
+        mark = {"body": queue["DELAYED_MARK"], "user": {"login": "test-mns[bot]"}}
         for enabler, comments, person in (
             ({"enabled_by": "someone"}, [mark | {"body": "Other"}], "@someone "),
-            ({"enabled_by": "lander", "enabled_by_bot": True}, [mark | {"user": {"type": "User"}}], "@o "),
+            ({"enabled_by": "lander", "enabled_by_bot": True}, [mark | {"user": {"login": "someone"}}], "@o "),
             ({"enabled_by": "someone"}, [mark], ""),
         ):
             pages = patch.dict(GitHub.take.__globals__, {"gh": lambda *_, found=comments: json.dumps([[], found])})
@@ -819,12 +1144,14 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
     NOT_ASKED = "Review skipped: excluded by label configuration"
     # Those after which the queue has to ask again.
     ENDLESS = ("refused", "silent", "stuck")
-    # The time that everything but an endless wait may take.
-    HORIZON = timedelta(hours=16)
+    # The hours that everything but an endless wait may take, unless something happens later. The results of an endless
+    # wait pile up, so each further hour makes the tests much slower.
+    HOURS = 10
 
-    def __init__(self, *courses: Course) -> None:
+    def __init__(self, *courses: Course, hours: int = HOURS) -> None:
         """Put a pull request of a person for each course into the queue, and one of Renovate behind them."""
         super().__init__("owner/repo", PAIRS)
+        self.end = NOW + timedelta(hours=hours)
         self.now = NOW
         self.target = 0
         self.prs = {number: Simulated(number, course) for number, course in enumerate(courses, start=1)}
@@ -858,7 +1185,7 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
                 action()
             elif timer:
                 self.now, timer = timer, None
-            if self.now - NOW > self.HORIZON:
+            if self.now > self.end:
                 return
             result = queue["advance"](self, ["stable"], dry_run=False, now=self.now)
             expect(result.fine, expected=True)
@@ -953,16 +1280,20 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
             label = fields["labels[]"]
             expect(label in pr.labels, expected=False)
             pr.labels.add(label)
-            if label == REVIEW:
-                self.after(0.1, partial(self.pass_gate, pr))
-            self.after(0.1, partial(self.start_checks_of if label == CHECKS else self.review, pr))
+            self.after(0.1, partial(self.pass_gate, pr))
+            self.after(0.1, partial(self.review, pr))
+
+    @override
+    def start_branch(self, pr: Any) -> None:
+        """Start the checks as a push to the branch of the queue does."""
+        self.after(0.1, partial(self.start_checks_of, self.prs[pr.number]))
 
     @override
     def pages(self, path: str) -> list[Any]:
         """Return the checks, statuses or comments of a pull request."""
         kind, name, what = path.partition("?")[0].split("/")
         if kind == "issues":
-            return [[{"body": body, "user": {"type": "Bot"}} for body in self.prs[int(name)].comments]]
+            return [[{"body": body, "user": {"login": "test-mns[bot]"}} for body in self.prs[int(name)].comments]]
         pr = next(pr for pr in self.prs.values() if pr.sha == name)
         return [{"check_runs": pr.runs}] if what == "check-runs" else [pr.statuses]
 
@@ -974,10 +1305,11 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
             request = {"enabledAt": ENABLED.isoformat()} if pr.enabled else None
             found = {"state": "OPEN", "headRefOid": pr.sha, "baseRefName": "stable", "autoMergeRequest": request}
             return [{"pullRequest": found}]
-        if query == queue["THREADS"]:
-            return [{"pullRequest": {"reviewThreads": {"nodes": []}}}]
+        if query == queue["REVIEWS"]:
+            return [{"pullRequest": conversation()}]
         if query == queue["LABELED"]:
-            event = {"label": {"name": SKIP}, "actor": {"__typename": "User", "login": "owner"}}
+            event = {"__typename": "LabeledEvent", "createdAt": self.now.isoformat(), "label": {"name": SKIP}}
+            event["actor"] = {"__typename": "User", "login": "owner"}
             return [{"pullRequest": {"timelineItems": {"nodes": [event]}}}]
         return [{"pullRequests": {"nodes": [self.node(pr) for pr in self.prs.values() if not pr.merged]}}]
 
@@ -999,14 +1331,23 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
             "isCrossRepository": False,
             "autoMergeRequest": enabled if pr.enabled else None,
             "labels": {"nodes": [{"name": label} for label in pr.labels]},
-            "commits": {"nodes": [{"commit": {"status": last and {"context": context}}}]},
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "committedDate": LONG_AGO.isoformat(),
+                            "parents": {"totalCount": 1},
+                            "status": last and {"context": context},
+                        }
+                    }
+                ]
+            },
         }
 
     @override
-    def read(self, path: str) -> Any:
-        """Return the permission of the one who added a label."""
-        expect(path.startswith("collaborators/"), expected=True)
-        return {"permission": "admin"}
+    def may_write(self, login: str) -> bool:
+        """Tell whether a person may write, as the one who added a label may."""
+        return login == "owner"
 
     @override
     def required(self, branch: str) -> frozenset[tuple[str, int]]:
@@ -1019,9 +1360,13 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
         return None if self.prs[pr.number].base == self.target else "it is behind"
 
     @override
+    def clean(self, prs: Any) -> None:
+        """There are no branches."""
+
+    @override
     def update(self, pr: Any) -> None:
         """Give a pull request a new head."""
-        self.remove_labels(pr, CHECKS, REVIEW)
+        self.remove_labels(pr, REVIEW)
         found = self.prs[pr.number]
         found.base, found.head, found.runs, found.statuses = self.target, found.head + 1, [], []
 
@@ -1034,9 +1379,9 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
 class SimulationTest(TestCase):
     """Check whole ways of pull requests through the queue, whatever GitHub and CodeRabbit do."""
 
-    def check(self, *courses: Course) -> None:
+    def check(self, *courses: Course, hours: int = Simulation.HOURS) -> None:
         """Play the courses together and check how each pull request ends."""
-        simulation = Simulation(*courses)
+        simulation = Simulation(*courses, hours=hours)
         with patch("builtins.print"):
             simulation.play()
         expect(simulation.renovate.merged, expected=True)
@@ -1088,7 +1433,7 @@ class SimulationTest(TestCase):
         for answers, rerun in product(self.answers(1), (35, 45, 100, 300, 450, 700)):
             course = Course(answers=answers, rerun=rerun)
             with self.subTest(course):
-                self.check(course)
+                self.check(course, hours=16)
 
     def test_checks_of_every_kind(self) -> None:
         """Failed, cancelled and missing checks take a pull request out, and replaced ones do not."""
@@ -1240,7 +1585,7 @@ class UpdateTest(TestCase):
                 # The update leaves nothing to do, so that the pull request goes on to its checks.
                 updated = replace(pr, head=run_git(self.remote, "rev-parse", branch).strip())
                 expect(queue["branch_step"](updated, github), None)
-        return [call.args[1] for call in leave.call_args_list]
+        return [call.args[1].reason for call in leave.call_args_list]
 
     def test_version_of_a_change(self) -> None:
         """A change of the program gets the next version of its target, unless it brings a higher one."""
@@ -1360,6 +1705,151 @@ class UpdateTest(TestCase):
         """The branch of a pull request that has just left the queue, or has another target, is not updated."""
         self.push(pull_request(1, head=self.head), unchanged=False)
         expect(run_git(self.remote, "rev-parse", "fix/1").strip(), self.head)
+
+    def branches(self) -> dict[str, str]:
+        """Return the branches of the queue in the remote with their commits."""
+        lines = run_git(self.remote, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/queue/")
+        return dict(line.split(" ") for line in lines.splitlines())
+
+    def test_branch_of_the_queue(self) -> None:
+        """The branch gets exactly the head that was found, and is made again when it has that head already."""
+        run_git(self.remote, "switch", "--quiet", "fix/1")
+        newer = self.commit("later")
+        github, pr = GitHub("o/r", PAIRS), pull_request(branch="fix/1", head=self.head)
+        github.fetch(pr)
+        for _ in range(2):
+            github.start_branch(pr)
+            expect(self.branches(), {"queue/stable/1": self.head})
+        with patch.dict(GitHub.take.__globals__, {"checked_git": Mock(wraps=queue["checked_git"])}):
+            github.start_branch(pr)
+            pushes = [
+                call.args for call in GitHub.take.__globals__["checked_git"].call_args_list if call.args[0] == "push"
+            ]
+        expect([args[-1] for args in pushes], [":refs/heads/queue/stable/1", f"{self.head}:refs/heads/queue/stable/1"])
+        github.fetch(replace(pr, head=newer))
+        github.start_branch(replace(pr, head=newer))
+        expect(self.branches(), {"queue/stable/1": newer})
+
+    def test_cleaning_leaves_other_branches(self) -> None:
+        """Only names that the queue makes are its branches, so nobody loses one with another name."""
+        names = ("queue/my-feature", "queue/2/3", "queue/stable/fix", "queue/release/0.36/4")
+        for name in names:
+            run_git(self.remote, "branch", "--force", name, self.head)
+        github = GitHub("o/r", PAIRS)
+        with patch.object(github, "check_runs", return_value=[]), patch("builtins.print"):
+            github.clean([])
+        expect(sorted(self.branches()), sorted(names[:-1]))
+
+    def test_cleaning(self) -> None:
+        """A branch of the queue stays while its pull request is open with that head, or while its checks run."""
+        for prs, running, expected in (
+            ([pull_request(head=self.head)], False, True),
+            # Also after it has left, because somebody can start a check again.
+            ([pull_request(head=self.head, enabled=None)], False, True),
+            ([pull_request(head="newer")], False, False),
+            ([pull_request(head=self.head, target="develop")], False, False),
+            ([], False, False),
+            ([], True, True),
+        ):
+            run_git(self.remote, "branch", "--force", "queue/stable/1", self.head)
+            github = GitHub("o/r", PAIRS)
+            with (
+                self.subTest(prs=prs, running=running),
+                patch.object(
+                    github, "check_runs", return_value=[{"status": "in_progress" if running else "completed"}]
+                ),
+                patch("builtins.print"),
+            ):
+                github.clean(prs)
+                expect("queue/stable/1" in self.branches(), expected)
+
+    def fork(self, *names: str, **changes: Any) -> Any:  # noqa: ANN401 - the class is from the script
+        """Return a pull request of a fork that changes some files."""
+        run_git(self.remote, "switch", "--quiet", "fix/1")
+        for name in names:
+            self.commit(name)
+        head = run_git(self.remote, "rev-parse", "HEAD").strip()
+        return pull_request(head=head, fork=True, enabled=None, **changes)
+
+    @staticmethod
+    def warn_about(pr: Any, page: dict[str, Any], writers: tuple[str, ...] = ("owner",)) -> list[str]:  # noqa: ANN401 - the class is from the script
+        """Return what the queue changes to bring the warnings about a pull request up to date."""
+        github = GitHub("o/r", PAIRS)
+        calls: list[str] = []
+
+        def mutate(query: str, **variables: str) -> dict[str, Any]:
+            name = next(name for name in WARNING_CALLS if queue[name] == query)
+            calls.append(f"{name} {variables.get('path') or variables.get('id') or variables['head']}")
+            return {"addPullRequestReview": {"pullRequestReview": {"id": "new"}}}
+
+        def lookup(path: str) -> dict[str, str] | None:
+            login = path.split("/")[-2]
+            return {"permission": "write" if login in writers else "read"} if login != "app" else None
+
+        with (
+            patch.object(github, "query", return_value=[{"pullRequest": page}]),
+            patch.object(github, "mutate", side_effect=mutate),
+            patch.object(github, "write", side_effect=lambda path, *_: calls.append(path)),
+            patch.dict(GitHub.take.__globals__, {"lookup": lookup}),
+        ):
+            github.warn_about(pr)
+            calls.append(str(queue_view(github, pr)))
+        return calls
+
+    def test_warnings_about_a_fork(self) -> None:
+        """New warnings appear all at once, and replace those of an earlier commit."""
+        label = "issues/1/labels"
+        expect(self.warn_about(self.fork("src/a.rs"), conversation()), ["warned=True open=False"])
+        pr = self.fork("build.rs", "scripts/a.py")
+        posted = [f"START_WARNING {pr.head}", "ADD_WARNING scripts/a.py", "ADD_WARNING build.rs", "SUBMIT_WARNING new"]
+        expect(self.warn_about(pr, conversation()), [label, *posted, "warned=False open=False"])
+        labeled = replace(pr, labels=frozenset({queue["SENSITIVE_LABEL"]}))
+        # What an interrupted run has left goes first, and nobody but the app can have posted a warning.
+        pending = warning(pr.head, state="PENDING")
+        expect(self.warn_about(labeled, conversation(pending))[:2], ["DELETE_WARNING R1", posted[0]])
+        other = warning(pr.head, author={"__typename": "User", "login": "test-mns"})
+        expect(self.warn_about(labeled, conversation(other)), [*posted, "warned=False open=False"])
+        old = conversation(warning("older"), threads=(thread("T1"), thread("T2", by="owner")))
+        expect(self.warn_about(labeled, old), [*posted, "RESOLVE T1", "warned=False open=True"])
+        # Nothing sensitive is left.
+        clean = pull_request(head=self.head, fork=True, labels=labeled.labels)
+        removed = f"{label}/external%3A%20sensitive%20changes"
+        expect(self.warn_about(clean, old), [removed, "RESOLVE T1", "warned=True open=True"])
+
+    def test_who_resolves_a_warning(self) -> None:
+        """A warning is settled only when somebody with write access has resolved it."""
+        pr = self.fork("build.rs", labels=frozenset({queue["SENSITIVE_LABEL"]}))
+        for by, expected in (
+            (None, ["warned=True open=True"]),
+            ("owner", ["warned=True open=False"]),
+            ("author", ["UNRESOLVE T1", "warned=True open=True"]),
+            # Such as the queue itself, when the author has pushed an earlier commit again.
+            ("app", ["UNRESOLVE T1", "warned=True open=True"]),
+        ):
+            with self.subTest(by=by):
+                page = conversation(warning(pr.head), threads=(thread("T1", by=by),))
+                expect(self.warn_about(pr, page), expected)
+        # Any other conversation is settled when it is resolved, whoever did it.
+        page = conversation(warning(pr.head), threads=(thread("T1", by="author", review="R2"),))
+        expect(self.warn_about(pr, page), ["warned=True open=False"])
+
+    def test_who_approves(self) -> None:
+        """Only the approval of the last commit by a person counts, and no other person may object."""
+        for opinions, expected in (
+            ([("User", "APPROVED", "head")], True),
+            ([("User", "APPROVED", "older")], False),
+            ([("Bot", "APPROVED", "head")], False),
+            ([("User", "DISMISSED", "head")], False),
+            ([("User", "APPROVED", "head"), ("User", "CHANGES_REQUESTED", "older")], False),
+            ([("User", "APPROVED", "head"), ("Bot", "CHANGES_REQUESTED", "head")], True),
+            ([], False),
+        ):
+            with self.subTest(opinions=opinions):
+                reviews = [
+                    {"state": state, "author": {"__typename": kind}, "commit": {"oid": head}}
+                    for kind, state, head in opinions
+                ]
+                expect(queue["approves"](reviews, "head"), expected)
 
     def test_names_of_authors(self) -> None:
         """No name of an author breaks an update, and one that git does not accept is left out."""
