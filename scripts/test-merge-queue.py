@@ -1777,8 +1777,10 @@ class UpdateTest(TestCase):
         github = GitHub("o/r", PAIRS)
         calls: list[str] = []
 
-        def mutate(query: str, **variables: str) -> dict[str, Any]:
+        def mutate(query: str, *, env: dict[str, str] | None = None, **variables: str) -> dict[str, Any]:
             name = next(name for name in WARNING_CALLS if queue[name] == query)
+            # GitHub refuses these to the app of the queue, and a review has to come from it.
+            expect((env or {}).get("GH_TOKEN"), "lander" if "RESOLVE" in name else None)
             calls.append(f"{name} {variables.get('path') or variables.get('id') or variables['head']}")
             return {"addPullRequestReview": {"pullRequestReview": {"id": "new"}}}
 
@@ -1791,6 +1793,7 @@ class UpdateTest(TestCase):
             patch.object(github, "mutate", side_effect=mutate),
             patch.object(github, "write", side_effect=lambda path, *_: calls.append(path)),
             patch.dict(GitHub.take.__globals__, {"lookup": lookup}),
+            patch.dict(os.environ, {"AUTOMERGE_TOKEN": "lander"}),
         ):
             github.warn_about(pr)
             calls.append(str(queue_view(github, pr)))

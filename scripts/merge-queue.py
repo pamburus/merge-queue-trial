@@ -967,6 +967,14 @@ def gh(*args: str, env: dict[str, str] | None = None) -> str:
         raise QueueError(msg) from error
 
 
+def lander() -> dict[str, str]:
+    """Return the environment for what only the app that lands the pull requests may do.
+
+    GitHub lets an app resolve a conversation, or open it again, only when it may write to the repository.
+    """
+    return os.environ | {"GH_TOKEN": os.environ["AUTOMERGE_TOKEN"]}
+
+
 class GitHub:
     """The pull requests of a repository on GitHub, and the steps that change them."""
 
@@ -1111,10 +1119,10 @@ class GitHub:
             self.post_warnings(pr, kinds, len(paths) - sum(map(len, kinds.values())), found)
         for thread in current or ():
             if thread["isResolved"] and not self.settled(thread):
-                self.mutate(UNRESOLVE, id=thread["id"])
+                self.mutate(UNRESOLVE, env=lander(), id=thread["id"])
         for thread in others:
             if not thread["isResolved"]:
-                self.mutate(RESOLVE, id=thread["id"])
+                self.mutate(RESOLVE, env=lander(), id=thread["id"])
 
     def post_warnings(self, pr: PullRequest, kinds: dict[str, list[str]], others: int, found: dict[str, Any]) -> None:
         """Post the warnings about the head of a fork. They appear all at once, so none is missing in a review."""
@@ -1131,10 +1139,10 @@ class GitHub:
         self.mutate(SUBMIT_WARNING, id=review_id)
 
     @staticmethod
-    def mutate(query: str, **variables: str) -> dict[str, Any]:
+    def mutate(query: str, *, env: dict[str, str] | None = None, **variables: str) -> dict[str, Any]:
         """Change something through the GraphQL API, and return the result."""
         args = (part for name, value in variables.items() for part in ("-f", f"{name}={value}"))
-        result: dict[str, Any] = json.loads(gh("api", "graphql", *args, "-f", f"query={query}"))
+        result: dict[str, Any] = json.loads(gh("api", "graphql", *args, "-f", f"query={query}", env=env))
         return dict(result["data"])
 
     def added(self, events: Iterable[dict[str, Any]], label: str) -> bool:
@@ -1441,8 +1449,7 @@ class GitHub:
 
     def disable_auto_merge(self, pr: PullRequest) -> None:
         """Disable auto-merge, as the app that may do so."""
-        automerge = os.environ | {"GH_TOKEN": os.environ["AUTOMERGE_TOKEN"]}
-        gh("pr", "merge", str(pr.number), "--repo", self.repo, "--disable-auto", env=automerge)
+        gh("pr", "merge", str(pr.number), "--repo", self.repo, "--disable-auto", env=lander())
 
     def take(self, pr: PullRequest, step: Step) -> bool:
         """Take a step for a pull request, and return whether it is still in the queue."""
