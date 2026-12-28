@@ -234,12 +234,14 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
       latestOpinionatedReviews(first: 100, writersOnly: true) {
         nodes { state submittedAt author { __typename } commit { oid } }
       }
-      reviews(last: 100) { nodes { id state body author { __typename login } commit { oid } } }
+      reviews(states: PENDING, first: 1) { nodes { id } }
       reviewThreads(first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id isResolved resolvedBy { login }
-          comments(first: 1) { nodes { pullRequestReview { id } } }
+          comments(first: 1) {
+            nodes { pullRequestReview { state body author { __typename login } commit { oid } } }
+          }
           replies: comments(last: 100) { nodes { body author { __typename login } } }
         }
       }
@@ -368,7 +370,7 @@ class PullRequest:
     approved: bool = False
     """Whether somebody with write access has approved this head after its workflows, and nobody objects."""
     allowed: datetime = NEVER
-    """When the workflows of the head of a fork first ran, which a maintainer has to approve."""
+    """When the check that needs the approval of a maintainer first passed on the head. Later runs do not matter."""
     warned: bool = True
     """Whether the warnings about the sensitive files that this head of a fork changes are there."""
 
@@ -543,12 +545,23 @@ def is_own(entry: dict[str, Any], mark: str) -> bool:
 
 def sensitive(paths: Iterable[str]) -> dict[str, list[str]]:
     """Return the sensitive ones of some files by their kind."""
-    found: dict[str, list[str]] = {}
+    found: dict[str, list[str]] = {kind: [] for kind in SENSITIVE}
     for path in sorted(paths):
         kind = next((kind for kind, patterns in SENSITIVE.items() if matches(path, patterns)), None)
         if kind:
-            found.setdefault(kind, []).append(path)
-    return {kind: found[kind] for kind in SENSITIVE if kind in found}
+            found[kind].append(path)
+    return {kind: files for kind, files in found.items() if files}
+
+
+def warnings_in(conversations: Iterable[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+    """Return those of the conversations that are warnings of the queue, each with the head that it is about."""
+    found = []
+    for thread in conversations:
+        for comment in thread["comments"]["nodes"]:
+            review = comment["pullRequestReview"]
+            if review and review["state"] != "PENDING" and is_own(review, WARNING_MARK):
+                found.append(((review["commit"] or {}).get("oid", ""), thread))
+    return found
 
 
 def listed(paths: list[str], files: str) -> str:
@@ -634,11 +647,12 @@ def approval_step(pr: PullRequest, now: datetime) -> Step | None:
         return None
     # The checks of the queue can reach the secrets of the repository. Auto-merge alone does not show that somebody has
     # looked at this commit, because it can stay enabled when an outsider pushes.
-    check = pr.checks.get(APPROVED)
-    if check and check.conclusion == "CANCELLED" and now - check.ended > CANCELLED_LIMIT:
-        return cancelled_step(pr, [APPROVED])
-    if check is None or check.conclusion != "SUCCESS":
-        return Step(Kind.PARK, "a maintainer has to approve the workflows of this commit, or they still run")
+    if pr.allowed == NEVER:
+        check = pr.checks.get(APPROVED)
+        if check and check.conclusion == "CANCELLED" and now - check.ended > CANCELLED_LIMIT:
+            return cancelled_step(pr, [APPROVED])
+        waiting = Step(Kind.PARK, "a maintainer has to approve the workflows of this commit, or they still run")
+        return failure_step(pr, frozenset({APPROVED}), now) or waiting
     if not pr.warned:
         return Step(Kind.PARK, "the warnings about its sensitive files are missing, which the next run adds")
     if pr.approved:
@@ -1004,6 +1018,7 @@ class GitHub:
         self.repo = repo
         self.pairs = pairs
         # What does not have to be read twice in a run.
+        self.writers: dict[str, bool] = {}
         self.rules: dict[str, frozenset[Key]] = {}
         self.fetched: set[tuple[str, str]] = set()
 
@@ -1056,7 +1071,6 @@ class GitHub:
         """Return a pull request with its checks, and its timeline, which is empty when nothing depends on it."""
         runs, statuses = self.check_runs(pr.head), self.statuses(pr)
         checks = latest([*runs, *self.checks_from(statuses)])
-        # The check runs again for some events, which takes no approval back.
         passed = [run for run in runs if (run["name"], run["app"]["id"]) == APPROVED and run["conclusion"] == "success"]
         allowed = min((datetime.fromisoformat(run["started_at"]) for run in passed), default=NEVER)
         needed = GATE in checks or SKIP_LABEL in pr.labels
@@ -1074,46 +1088,29 @@ class GitHub:
     def details(self, pr: PullRequest, now: datetime) -> PullRequest:
         """Return a pull request with its checks and review threads."""
         pr, timeline = self.checked(pr, now)
-        found, threads = self.reviews(pr)
+        found = self.reviews(pr)
+        threads = found["reviewThreads"]["nodes"]
         pr = replace(
             pr,
             open_threads=any(not thread["isResolved"] for thread in threads),
-            unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.added(timeline, SKIP_LABEL)),
-            # GitHub gives the last approval or objection of each person who may write to the repository.
-            approved=approves(found["latestOpinionatedReviews"]["nodes"], pr.head, pr.allowed),
+            unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.skipped(timeline)),
         )
         if not pr.fork:
             return pr
-        current, _ = self.warned(pr, found, threads)
+        current = [thread for head, thread in warnings_in(threads) if head == pr.head]
         return replace(
             pr,
-            warned=current is not None or not sensitive(self.changes(pr)),
-            open_threads=pr.open_threads or any(not self.settled(thread) for thread in current or ()),
+            # GitHub gives the last approval or objection of each person who may write to the repository.
+            approved=approves(found["latestOpinionatedReviews"]["nodes"], pr.head, pr.allowed),
+            warned=bool(current) or not sensitive(self.changes(pr)),
+            open_threads=pr.open_threads or any(not self.settled(thread) for thread in current),
         )
 
-    def reviews(self, pr: PullRequest) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Return the reviews of a pull request, and all its conversations."""
+    def reviews(self, pr: PullRequest) -> dict[str, Any]:
+        """Return the reviews of a pull request, with all its conversations."""
         pages = [page["pullRequest"] for page in self.query(REVIEWS, "-F", f"number={pr.number}")]
-        return pages[0], [thread for page in pages for thread in page["reviewThreads"]["nodes"]]
-
-    @staticmethod
-    def warned(
-        pr: PullRequest, found: dict[str, Any], threads: Iterable[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]]]:
-        """Return the conversations of the warnings about the head, or None without any, and those of other heads."""
-        heads = {
-            review["id"]: (review["commit"] or {}).get("oid")
-            for review in found["reviews"]["nodes"]
-            if review["state"] != "PENDING" and is_own(review, WARNING_MARK)
-        }
-        own = [
-            (heads[comment["pullRequestReview"]["id"]], thread)
-            for thread in threads
-            for comment in thread["comments"]["nodes"]
-            if (comment["pullRequestReview"] or {}).get("id") in heads
-        ]
-        current = [thread for head, thread in own if head == pr.head] if pr.head in heads.values() else None
-        return current, [thread for head, thread in own if head != pr.head]
+        threads = [thread for page in pages for thread in page["reviewThreads"]["nodes"]]
+        return {**pages[0], "reviewThreads": {"nodes": threads}}
 
     def settled(self, thread: dict[str, Any]) -> bool:
         """Tell whether somebody with write access has resolved a warning. The author can resolve it as well."""
@@ -1122,8 +1119,10 @@ class GitHub:
 
     def may_write(self, login: str) -> bool:
         """Tell whether a person may write to the repository. An app is no such person."""
-        found = lookup(f"repos/{self.repo}/collaborators/{quote(login)}/permission")
-        return found is not None and found["permission"] in {"admin", "write"}
+        if login not in self.writers:
+            found = lookup(f"repos/{self.repo}/collaborators/{quote(login)}/permission")
+            self.writers[login] = found is not None and found["permission"] in {"admin", "write"}
+        return self.writers[login]
 
     def changes(self, pr: PullRequest) -> dict[str, str]:
         """Return the files that a pull request changes."""
@@ -1133,20 +1132,22 @@ class GitHub:
         """Bring the warnings about the sensitive files of a fork up to date."""
         paths = self.changes(pr)
         kinds = sensitive(paths)
-        found, threads = self.reviews(pr)
-        current, others = self.warned(pr, found, threads)
+        if not kinds and SENSITIVE_LABEL not in pr.labels:
+            return
+        found = self.reviews(pr)
+        posted = warnings_in(found["reviewThreads"]["nodes"])
         if kinds and SENSITIVE_LABEL not in pr.labels:
             self.add_label(pr, SENSITIVE_LABEL)
-        elif not kinds:
-            self.remove_labels(pr, SENSITIVE_LABEL)
-        if kinds and current is None:
+        if kinds and all(head != pr.head for head, _ in posted):
             self.post_warnings(pr, kinds, len(paths) - sum(map(len, kinds.values())), found)
-        for thread in current or ():
-            if thread["isResolved"] and not self.settled(thread):
-                self.reopen(thread)
-        for thread in others:
-            if not thread["isResolved"]:
+        for head, thread in posted:
+            if head != pr.head and not thread["isResolved"]:
                 self.mutate(RESOLVE, env=lander(), id=thread["id"])
+            elif head == pr.head and thread["isResolved"] and not self.settled(thread):
+                self.reopen(thread)
+        # The label goes last, because without it, no later run looks for old warnings.
+        if not kinds:
+            self.remove_labels(pr, SENSITIVE_LABEL)
 
     def reopen(self, thread: dict[str, Any]) -> None:
         """Open a warning again that somebody without write access has resolved, and say why the first time."""
@@ -1158,8 +1159,7 @@ class GitHub:
         """Post the warnings about the head of a fork. They appear all at once, so none is missing in a review."""
         # A run that was interrupted can have left a review that nobody else sees, and there can be only one.
         for review in found["reviews"]["nodes"]:
-            if review["state"] == "PENDING":
-                self.mutate(DELETE_WARNING, id=review["id"])
+            self.mutate(DELETE_WARNING, id=review["id"])
         files = f"https://github.com/{self.repo}/pull/{pr.number}/files"
         body = warning_summary(kinds, pr.head, others, files)
         started = self.mutate(START_WARNING, pr=found["id"], head=pr.head, body=body)
@@ -1175,9 +1175,9 @@ class GitHub:
         result: dict[str, Any] = json.loads(gh("api", "graphql", *args, "-f", f"query={query}", env=env))
         return dict(result["data"])
 
-    def added(self, events: Iterable[dict[str, Any]], label: str) -> bool:
-        """Tell whether a person who may write to the repository was the last to add a label."""
-        found = [event for event in labels_of(events, label) if event["__typename"] == "LabeledEvent"]
+    def skipped(self, events: Iterable[dict[str, Any]]) -> bool:
+        """Tell whether the last one to add the label that skips the review may write to the repository."""
+        found = [event for event in labels_of(events, SKIP_LABEL) if event["__typename"] == "LabeledEvent"]
         # Also roles without write access can add a label. The app itself must never decide this.
         if not found or (found[-1]["actor"] or {}).get("__typename") != "User":
             return False
@@ -1356,22 +1356,26 @@ class GitHub:
         required = self.required(pr.target) - {REVIEW}
         if not self.unchanged(pr):
             return
-        if any(key not in pr.checks or pr.checks[key].conclusion == "CANCELLED" for key in required):
-            self.start_branch(pr)
+        known = [pr.checks[key].conclusion for key in required & pr.checks.keys()]
+        if len(known) < len(required) or "CANCELLED" in known:
+            # What is missing can still come from the checks that run, because some start only after others. A cancelled
+            # one does not come back.
+            self.start_branch(pr, again="" not in known or "CANCELLED" in known)
         # The status comes last, so that a run that is interrupted before it starts the checks again.
         self.set_status(pr, "pending", CHECKING)
 
     @staticmethod
-    def start_branch(pr: PullRequest) -> None:
+    def start_branch(pr: PullRequest, *, again: bool) -> None:
         """Push the head to the branch of the queue, which starts the checks. The results count for the commit.
+
+        If the branch has the head already, the checks were started before. Then this starts them only if told so.
 
         The checks can reach the secrets of the repository, also with the code of a fork. This starts them only for a
         commit that a maintainer has let the other checks run for, and whose pull request still has auto-merge enabled.
         """
         ref = queue_ref(pr)
         if remote_head(ref) == pr.head:
-            # What is missing can still come from the checks that run, because some start only after others.
-            if any(not check.conclusion for check in pr.checks.values()):
+            if not again:
                 return
             # GitHub reports no push when the branch has the commit already.
             checked_git("push", "--quiet", "origin", f":{ref}")
