@@ -11,7 +11,7 @@ import os
 import runpy
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -91,6 +91,7 @@ def next_steps(
     *,
     runs: tuple[tuple[tuple[str, int], str, int], ...] = (),
     events: tuple[tuple[str, int], ...] = (),
+    opinions: Iterable[dict[str, Any]] = (),
 ) -> list[tuple[int, str]]:
     """Return the steps that the queue takes for pull requests, from what GitHub reports.
 
@@ -116,7 +117,7 @@ def next_steps(
         {"__typename": "LabeledEvent", "label": {"name": label}, "actor": owner, "createdAt": ago(minutes)}
         for label, minutes in events
     ]
-    page = {"pullRequest": conversation() | {"timelineItems": {"nodes": labeled}}}
+    page = {"pullRequest": conversation(opinions=tuple(opinions)) | {"timelineItems": {"nodes": labeled}}}
     github = GitHub("o/r", PAIRS)
     steps: list[tuple[int, str]] = []
 
@@ -134,6 +135,7 @@ def next_steps(
         patch.object(github, "query", return_value=[page]),
         patch.object(github, "pages", side_effect=pages),
         patch.object(github, "clean"),
+        patch.object(github, "changes", return_value={}),
         patch.object(github, "take", side_effect=take),
         patch("builtins.print"),
     ):
@@ -1843,9 +1845,11 @@ class UpdateTest(TestCase):
         expect(self.warn_about(pr, page), ["warned=True open=False"])
 
     def test_who_approves(self) -> None:
-        """Only the approval of the last commit by a person counts, and no other person may object."""
+        """Only the approval of the last commit by a person after its workflows counts, and nobody may object."""
         for opinions, expected in (
             ([("User", "APPROVED", "head")], True),
+            # GitHub stores the approval with the newest commit, which the person has maybe not seen.
+            ([("User", "APPROVED", "head", 20)], False),
             ([("User", "APPROVED", "older")], False),
             ([("Bot", "APPROVED", "head")], False),
             ([("User", "DISMISSED", "head")], False),
@@ -1855,10 +1859,18 @@ class UpdateTest(TestCase):
         ):
             with self.subTest(opinions=opinions):
                 reviews = [
-                    {"state": state, "author": {"__typename": kind}, "commit": {"oid": head}}
-                    for kind, state, head in opinions
+                    {
+                        "state": state,
+                        "author": {"__typename": kind},
+                        "commit": {"oid": head},
+                        "submittedAt": (NOW - timedelta(minutes=minutes[0] if minutes else 1)).isoformat(),
+                    }
+                    for kind, state, head, *minutes in opinions
                 ]
-                expect(queue["approves"](reviews, "head"), expected)
+                # The workflows of the head ran first ten minutes ago, and once more since.
+                runs = ((queue["APPROVED"], "success", 10), (queue["APPROVED"], "success", 0))
+                steps = next_steps([pull_request(head="head", fork=True)], runs=runs, opinions=reviews)
+                expect([kind for _, kind in steps], ["START_CHECKS" if expected else "LEAVE"])
 
     def test_names_of_authors(self) -> None:
         """No name of an author breaks an update, and one that git does not accept is left out."""
