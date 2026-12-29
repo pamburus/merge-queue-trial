@@ -3,7 +3,7 @@
 use std::hint::black_box;
 
 /// Sets how long the program runs: each more takes about 60% longer.
-const N: u32 = 28;
+const N: u32 = 29;
 
 fn main() {
     println!("Fibonacci: {}", fibonacci(black_box(N)));
