@@ -4,3 +4,4 @@ A public test bed for the merge queue of [hl](https://github.com/pamburus/hl). T
 One more line.
 And another one.
 A line for the cancelled check.
+Another line for a cancelled check.
