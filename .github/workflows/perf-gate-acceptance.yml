@@ -25,18 +25,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LABEL: ${{ github.event.label.name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BRANCH: ${{ format('queue/{0}/{1}', github.base_ref, github.event.pull_request.number) }}
         run: |
           if [[ "$LABEL" != perf-regression-accepted ]]; then
             echo "The label $LABEL does not concern the gate."
             exit 0
           fi
-          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci-perf-gate.yml/runs?event=push&branch=$BRANCH&head_sha=$HEAD_SHA&per_page=1"
+          # The gate runs in the later attempts of the run, which the first one leaves out.
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci-full.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=1"
           while run=$(gh api "$runs" --jq '.workflow_runs[0] | select(.) | "\(.id) \(.status)"') && [[ -n "$run" ]]; do
             # GitHub refuses to run again what still runs.
             if [[ "${run#* }" == completed ]]; then
-              gh run rerun "${run% *}" --repo "$GITHUB_REPOSITORY"
-              echo "Started the gate of run ${run% *} again."
+              job=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/${run% *}/jobs?per_page=100" \
+                --jq '.jobs[] | select(.name == "Performance / Gate") | .id')
+              [[ -n "$job" ]] || break
+              gh api --silent --method POST "repos/$GITHUB_REPOSITORY/actions/jobs/$job/rerun"
+              echo "Started the gate again."
               exit 0
             fi
             sleep 10
