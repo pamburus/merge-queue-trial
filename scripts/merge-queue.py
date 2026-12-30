@@ -401,6 +401,8 @@ class PullRequest:
     """When the queue asked for a review of the head, in order."""
     notified: bool = False
     """Whether a person knows that the review is late."""
+    first: bool = False
+    """Whether the run of the expensive checks has ended its first attempt, which leaves them out, and has no other."""
     held: bool = False
     """Whether required checks of a fork wait until a maintainer approves their workflows."""
     objected: bool = False
@@ -802,7 +804,9 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
     # When all have passed before auto-merge was enabled, none is left whose end starts the next run.
     if not (waiting := unfinished(pr, required)):
         return None
-    if not pr.step or pr.status is None:
+    # The first attempt can still have run when the queue last looked, so that it could not start another one.
+    unstarted = pr.first and any(key not in pr.checks for key in waiting)
+    if not pr.step or pr.status is None or unstarted:
         return Step(Kind.START_CHECKS, "it is up to date")
     # Later, the checks have passed on this head once. One that runs again, as some do for every label, does not stop
     # the review, and has to pass only before the merge. It has a time limit of its own.
@@ -1186,8 +1190,11 @@ class GitHub:
         pr, timeline = self.checked(pr, now)
         found = self.reviews(pr)
         threads = found["reviewThreads"]["nodes"]
+        runs = self.runs(pr)
+        full = runs.get(FULL)
         pr = replace(
             pr,
+            first=bool(full and full["run_attempt"] == 1 and full["status"] == "completed"),
             open_threads=any(not thread["isResolved"] for thread in threads),
             unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.skipped(timeline)),
         )
@@ -1197,7 +1204,7 @@ class GitHub:
         return replace(
             pr,
             # GitHub gives the last approval or objection of each person who may write to the repository.
-            held=any(run["conclusion"] == HELD for run in self.runs(pr).values()),
+            held=any(run["conclusion"] == HELD for run in runs.values()),
             objected=objects(found["latestOpinionatedReviews"]["nodes"]),
             asked=bool(current),
             acceptable=acceptable(self.changes(pr)),

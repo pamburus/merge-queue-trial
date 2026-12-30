@@ -130,7 +130,7 @@ def next_steps(
     def pages(path: str) -> list[Any]:
         if "actions/runs?" in path:
             # The last run of each workflow counts.
-            old, new = ({"path": held, "run_number": number} for number in (1, 2))
+            old, new = ({"path": held, "run_number": n, "run_attempt": 1, "status": "completed"} for n in (1, 2))
             return [{"workflow_runs": [new | {"conclusion": "action_required"}, old | {"conclusion": "success"}]}]
         return [{"check_runs": checks} if "check-runs" in path else []]
 
@@ -736,6 +736,8 @@ class ReadTest(TestCase):
                 item = {"created_at": "2026-12-27T10:00:00Z", "description": "No testable files", "creator": creator}
                 contexts = ("codecov/patch", queue["STATUS"])
                 return json.dumps([[item | {"context": context, "state": "success"}] for context in contexts])
+            if "actions/runs?" in args[-1]:
+                return json.dumps([{"workflow_runs": []}])
             run = {"output": {"title": None}, "started_at": "2026-12-27T10:00:00Z", "app": {"id": 1}}
             results = (("Lint", "success"), ("Build", "failure"))
             return json.dumps(
@@ -1329,6 +1331,8 @@ class Course:
     """Whether each label starts a check again, as the performance gate does."""
     mergeable: bool = True
     """Whether auto-merge can merge the pull request once it is accepted."""
+    first: float = 0
+    """How many minutes the first attempt takes, which each push starts and which leaves the checks out."""
 
 
 @dataclass
@@ -1349,6 +1353,8 @@ class Simulated:
     """The checks of the head."""
     statuses: list[dict[str, Any]] = field(default_factory=list)
     comments: list[str] = field(default_factory=list)
+    pushed: datetime = NOW
+    attempts: int = 1
 
     @property
     def sha(self) -> str:
@@ -1391,6 +1397,7 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
         for pr in self.prs.values():
             if pr.course.skip is not None:
                 self.after(pr.course.skip, partial(pr.labels.add, SKIP))
+            self.after(pr.course.first, lambda: None)
             if pr.course.rerun is not None:
                 self.after(pr.course.rerun, partial(self.start_again, pr))
             for move in range(pr.course.moves):
@@ -1517,13 +1524,17 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
         """Return the run that the push of the head has started."""
         found = self.prs[pr.number]
         running = any(run["conclusion"] is None for run in found.runs if run["name"] != REVIEW_CHECK[0])
+        running |= self.now < found.pushed + timedelta(minutes=found.course.first)
         status = "in_progress" if running else "completed"
         run = {"number": pr.number, "conclusion": "skipped", "display_title": "Checks for stable", "status": status}
+        run["run_attempt"] = found.attempts
         return {queue["FULL"]: run}
 
     @override
     def start_attempt(self, run: dict[str, Any]) -> None:
         """Start the checks as another attempt does."""
+        expect(run["status"], "completed")
+        self.prs[run["number"]].attempts += 1
         self.after(0.1, partial(self.start_checks_of, self.prs[run["number"]]))
 
     @override
@@ -1603,6 +1614,8 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
         self.remove_labels(pr, REVIEW)
         found = self.prs[pr.number]
         found.base, found.head, found.runs, found.statuses = self.target, found.head + 1, [], []
+        found.pushed, found.attempts = self.now, 1
+        self.after(found.course.first, lambda: None)
 
     @override
     def disable_auto_merge(self, pr: Any) -> None:
@@ -1668,6 +1681,12 @@ class SimulationTest(TestCase):
             course = Course(answers=answers, rerun=rerun)
             with self.subTest(course):
                 self.check(course, hours=16)
+
+    def test_first_attempt_that_still_runs(self) -> None:
+        """The turn of a pull request can come before its first attempt has ended, which must not lose the checks."""
+        for first, moves in product((0.05, 1, 20, 40), (0, 1)):
+            self.check(Course(first=first, moves=moves))
+            self.check(Course(first=first, moves=moves), Course(first=first))
 
     def test_checks_of_every_kind(self) -> None:
         """Failed, cancelled and missing checks take a pull request out, and replaced ones do not."""
