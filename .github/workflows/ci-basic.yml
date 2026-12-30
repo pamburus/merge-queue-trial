@@ -1,4 +1,5 @@
 name: CI
+run-name: "${{ github.event_name == 'pull_request' && format('Basics for #{0} into {1}', github.event.pull_request.number, github.base_ref) || '' }}"
 
 on:
   push:
@@ -20,3 +21,4 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - run: trial/check.sh "Test / Other"
+      - run: test ! -f docs/only-develop.md || test "$GITHUB_BASE_REF" != stable
