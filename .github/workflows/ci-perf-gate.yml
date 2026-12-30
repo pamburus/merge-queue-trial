@@ -1,269 +1,28 @@
-name: CI
+name: Performance
 
 on:
-  push:
-    branches: [develop, stable, release/*, "queue/**"]
-  # Include PRs to master that will be retargeted to develop.
-  pull_request:
-    branches: [master]
-    types: [opened, reopened, synchronize, labeled, unlabeled, edited]
+  workflow_call:
 
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-Dwarnings"
-  RUSTUP_TOOLCHAIN: stable
-
-defaults:
-  run:
-    shell: bash -euo pipefail {0}
+  pull-requests: read
 
 jobs:
-  # Compares the instruction counts of the release build with those of its base, see scripts/README.md. On pushes, it
-  # keeps the release build, so that pull requests based on that commit do not have to build their base.
-  perf-gate:
-    name: Performance / Gate
-    env:
-      # On the branch of the merge queue, its last part is the number of the pull request.
-      QUEUED: ${{ startsWith(github.ref, 'refs/heads/queue/') }}
-      EVALUATE: >-
-        ${{ github.event_name == 'push' ||
-        contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) ||
-        (github.event.action == 'edited' && github.event.changes.base.ref.from != '') ||
-        ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-        github.event.pull_request.state == 'open' && github.event.label.name == 'perf-regression-accepted') }}
-      VERDICT_SCOPE: >-
-        ${{ format('PR {0} / base {1}', github.event.pull_request.number, github.event.pull_request.base.sha) }}
-      ACCEPTED: ${{ contains(github.event.pull_request.labels.*.name, 'perf-regression-accepted') }}
-    # Only real checks for the same evaluation may supersede each other.
-    concurrency:
-      group: >-
-        ${{ github.event_name == 'pull_request'
-        && (contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) ||
-        (github.event.action == 'edited' && github.event.changes.base.ref.from != '') ||
-        ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-        github.event.pull_request.state == 'open' && github.event.label.name == 'perf-regression-accepted'))
-        && format('perf-gate-pr-{0}-{1}-{2}', github.event.pull_request.number,
-        github.event.pull_request.head.sha, github.event.pull_request.base.sha)
-        || format('perf-gate-run-{0}', github.run_id) }}
-      cancel-in-progress: true
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: read
-    runs-on: ubuntu-latest
-
+  gate:
+    name: Gate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
-      # The check suite for a metadata update must still report the required job. Re-runs reuse the verdict too, so
-      # that an evaluation runs once for each head, base and acceptance state: to measure again, re-run the run that
-      # evaluated it, or one started by an update that needs an evaluation.
-      - name: Reuse the verdict for an unrelated update
-        id: verdict
-        if: env.EVALUATE == 'false'
-        env:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          VERDICT_KEY: ${{ format('{0} / accepted {1}', env.VERDICT_SCOPE, env.ACCEPTED) }}
-          # Longer than an evaluation that builds both the head and the base.
-          WAIT_SECONDS: 2400
         run: |
-          # A re-run keeps the labels of its event, so the verdict is reused only while the acceptance is unchanged.
-          labels=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels -q '.labels[].name') || exit 0
-          accepted=false
-          if grep -Fixq perf-regression-accepted <<< "$labels"; then
-            accepted=true
+          # Read now, so that another attempt sees the current labels.
+          if [[ -n "$PR" ]] && gh pr view "$PR" --json labels -q '.labels[].name' | grep -Fxq perf-regression-accepted; then
+            echo accepted; exit 0
           fi
-          if [[ "$accepted" != "$ACCEPTED" ]]; then
-            echo "The acceptance label has changed since the event of this run, so this run evaluates the gate itself."
-            exit 0
-          fi
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-perf-gate.yml/runs?event=pull_request&head_sha=$PR_HEAD&per_page=30" \
-            --jq '.workflow_runs[] | [.id, .run_number, .status] | @tsv') || exit 0
-          deadline=$((SECONDS + WAIT_SECONDS))
-          while IFS=$'\t' read -r run number status; do
-            [[ -n "$run" && "$number" -lt "$GITHUB_RUN_NUMBER" ]] || continue
-            # An earlier run that has not finished, such as an evaluation re-run together with this one, may still
-            # supply the verdict, so wait for it rather than measure the same commits in parallel. A queued run might
-            # not have published its jobs yet, and a finished one can be re-run while this one checks it.
-            while :; do
-              if [[ "$status" == completed ]]; then
-                verdict=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" \
-                  --jq '.jobs[] | select(.name == "Performance / Gate") |
-                  if .status != "completed" then "running"
-                  else select(any(.steps[]?; .name == env.VERDICT_KEY and .conclusion == "success")) | .conclusion end') ||
-                  exit 0
-                [[ "$verdict" == running ]] || break
-              fi
-              # After the deadline, only the verdicts of finished runs are considered.
-              if (( SECONDS >= deadline )); then
-                echo "Workflow run $run has not finished in time, so its verdict is not considered."
-                continue 2
-              fi
-              sleep 30
-              status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .status) || exit 0
-            done
-            case "$verdict" in
-              success|failure)
-                echo "reuse=true" >> "$GITHUB_OUTPUT"
-                echo "Reused the $verdict verdict from workflow run $run."
-                [[ "$verdict" == success ]]
-                exit
-                ;;
-              ?*)
-                # An aborted evaluation cannot supply a verdict.
-                exit 0
-                ;;
-            esac
-          done <<< "$runs"
-
-      # For pull requests, the merge commit and its first parent, the base it is compared with.
-      - name: Checkout repository
-        if: steps.verdict.outputs.reuse != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
-
-      - name: Detect changed inputs
-        id: inputs
-        if: steps.verdict.outputs.reuse != 'true' && (github.event_name == 'pull_request' || env.QUEUED == 'true')
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: ./.github/actions/ci-inputs
-
-      - name: Install latest toolchain
-        if: &run_performance ${{ steps.verdict.outputs.reuse != 'true' && steps.inputs.outputs.changed-performance != 'false' }}
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-
-      - name: Identify build environment
-        if: *run_performance
-        id: build-env
-        run: |
-          # A restored binary must have been built with the same compiler, flags and runner image as the candidate.
-          fingerprint=$(printf '%s\n' "$(rustc -Vv)" "$RUSTFLAGS" "$ImageOS" "$ImageVersion" | sha256sum)
-          echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Rust cache
-        if: *run_performance
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Build
-        if: *run_performance
-        run: cargo build --locked --release
-
-      - name: Find the base
-        if: *run_performance
-        id: base
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
-          elif [[ "$QUEUED" == true ]]; then
-            target="${GITHUB_REF#refs/heads/queue/}"
-            git fetch --quiet --no-tags --unshallow origin "$GITHUB_REF" "+refs/heads/${target%/*}:refs/remotes/origin/base"
-            echo "sha=$(git merge-base HEAD refs/remotes/origin/base)" >> "$GITHUB_OUTPUT"
-          else
-            mkdir -p target/perf-gate
-            cp target/release/hl "target/perf-gate/hl-$GITHUB_SHA"
-            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Saved at the end of the job when missing: on pushes the release build, in pull requests a base build made by
-      # the script, which only that pull request can use.
-      - name: Cache base build
-        if: *run_performance
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/perf-gate/hl-${{ steps.base.outputs.sha }}
-          key: perf-gate-base-${{ steps.build-env.outputs.fingerprint }}-${{ steps.base.outputs.sha }}
-
-      # Without the libc debug symbols it depends on: they must match the libc version exactly, so installing them
-      # upgrades libc, which takes most of the time, and cachegrind counts without them. The package lists of the runner
-      # image are usually recent enough, they are updated only when downloading from them fails.
-      - name: Install valgrind
-        if: &run_pr_performance >-
-          steps.verdict.outputs.reuse != 'true' && (github.event_name == 'pull_request' || env.QUEUED == 'true') && steps.inputs.outputs.changed-performance != 'false'
-        working-directory: ${{ runner.temp }}
-        run: |
-          apt-get download -q valgrind || { sudo apt-get update -q && apt-get download -q valgrind; }
-          sudo dpkg -i --ignore-depends=libc6-dbg valgrind_*.deb
-
-      - name: Install uv if the input detector failed
-        if: >-
-          steps.verdict.outputs.reuse != 'true' && (github.event_name == 'pull_request' || env.QUEUED == 'true') && steps.inputs.outcome != 'success'
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-
-      - name: Compare instruction counts with the base
-        id: compare
-        if: *run_pr_performance
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE: ${{ steps.base.outputs.sha }}
-          PR: ${{ github.event.pull_request.number }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          PR="${PR:-${GITHUB_REF##*/}}"
-          # The label is read here rather than from the event, so that re-running the job after adding it takes effect.
-          set --
-          labels=$(gh pr view "$PR" --json labels -q '.labels[].name')
-          if grep -Fixq perf-regression-accepted <<< "$labels"; then
-            set -- --report-only
-            echo 'mode=report-only' >> "$GITHUB_OUTPUT"
-          else
-            echo 'mode=enforce' >> "$GITHUB_OUTPUT"
-          fi
-          scripts/perf-gate.py --base "$BASE" --base-cache "target/perf-gate/hl-$BASE" \
-            --hl target/release/hl --markdown perf-gate.md --report-head "$PR_HEAD" "$@"
-
-      # Also when the check fails. The token of pull requests from forks cannot comment, so the comment is posted by the
-      # perf-gate-report workflow from the uploaded report.
-      - name: Report instruction counts
-        if: >-
-          !cancelled() &&
-          (github.event_name == 'pull_request' || env.QUEUED == 'true') && hashFiles('perf-gate.md') != ''
-        env:
-          PR: ${{ github.event.pull_request.number }}
-          MODE: ${{ steps.compare.outputs.mode }}
-          BASE: ${{ steps.base.outputs.sha }}
-        run: |
-          PR="${PR:-${GITHUB_REF##*/}}"
-          cat perf-gate.md >> "$GITHUB_STEP_SUMMARY"
-          mkdir perf-gate-report
-          cp perf-gate.md perf-gate-report/
-          echo "$PR" > perf-gate-report/pr
-          echo "$MODE" > perf-gate-report/mode
-          echo "$BASE" > perf-gate-report/base
-
-      - name: Upload instruction count report
-        if: >-
-          !cancelled() && hashFiles('perf-gate-report/pr') != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: perf-gate-report
-          path: perf-gate-report
-          retention-days: 1
-          # Replaces the report of an earlier attempt when the job is re-run.
-          overwrite: true
-
-      # Keep the names evaluable even when the runner skips a marker. Only the successful
-      # marker can supply a verdict, and its name must match VERDICT_KEY on later runs.
-      - name: >-
-          ${{ format('PR {0} / base {1} / accepted true', github.event.pull_request.number,
-          github.event.pull_request.base.sha) }}
-        if: >-
-          !cancelled() && github.event_name == 'pull_request' && steps.verdict.outputs.reuse != 'true' &&
-          (steps.compare.outputs.mode == 'report-only' || (steps.compare.outputs.mode == '' && env.ACCEPTED == 'true'))
-        run: 'true'
-
-      - name: >-
-          ${{ format('PR {0} / base {1} / accepted false', github.event.pull_request.number,
-          github.event.pull_request.base.sha) }}
-        if: >-
-          !cancelled() && github.event_name == 'pull_request' && steps.verdict.outputs.reuse != 'true' &&
-          !(steps.compare.outputs.mode == 'report-only' || (steps.compare.outputs.mode == '' && env.ACCEPTED == 'true'))
-        run: 'true'
+          trial/check.sh "Performance / Gate"

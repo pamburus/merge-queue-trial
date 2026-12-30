@@ -1,99 +1,68 @@
 name: CI
+# The queue starts the expensive checks of a pull request by a second attempt of this run.
+run-name: ${{ github.event_name == 'pull_request' && format('Checks for {0}', github.base_ref) || '' }}
 
 on:
   push:
-    branches: [master, develop, stable, release/*, "queue/**"]
+    branches: [develop, stable, release/*]
   pull_request:
-    branches: [master]
+    branches: [master, develop, stable, release/*]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   test:
-    if: ${{ !cancelled() }}
-    name: Test / Rust / ${{ matrix.platform }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [Linux, macOS, Windows]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: trial/check.sh "Test / Rust / ${{ matrix.platform }}"
-
-  forward-merge-tests:
-    if: ${{ !cancelled() }}
-    name: Test / Python / Forward merge
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: trial/check.sh "Test / Python / Forward merge"
-
-  forward-merge-rehearsal:
-    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/queue/')
-    name: Forward merge / Compatibility
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: trial/check.sh "Forward merge / Compatibility"
+    name: Test
+    if: &due >-
+      !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'master' || github.run_attempt > 1)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-tests.yml
 
   msrv:
-    if: ${{ !cancelled() }}
-    name: MSRV / ${{ matrix.platform }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [Linux, macOS, Windows]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: trial/check.sh "MSRV / ${{ matrix.platform }}"
+    name: MSRV
+    if: *due
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-msrv.yml
 
-  test-nix:
-    if: ${{ !cancelled() }}
-    name: Test / Nix
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: trial/check.sh "Test / Nix"
-      - name: Tell whether the token is there
-        env:
-          TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-        run: echo "TOKEN ${TOKEN:+IS THERE}${TOKEN:-is missing}" | sed 's/THERE.*/THERE/'
+  forward-merge:
+    name: Forward merge
+    if: *due
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-forward-merge.yml
 
-  # Only this job may upload to the cache. It is apart from the tests, so that the code of a pull request never runs next to
-  # the token, and its environment admits only the release lines.
-  cache-nix:
-    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/queue/')
-    name: Cache / Nix
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    environment:
-      name: cachix
-      deployment: false
-    steps:
-      - name: Tell whether the token is there
-        env:
-          TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-        run: echo "TOKEN ${TOKEN:+IS THERE}${TOKEN:-is missing}" | sed 's/THERE.*/THERE/'
+  coverage:
+    name: Coverage
+    if: *due
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/ci-coverage.yml
+
+  codeql:
+    name: CodeQL
+    if: *due
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+      statuses: read
+    uses: ./.github/workflows/code-scanning.yml
+
+  performance:
+    name: Performance
+    if: *due
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-perf-gate.yml
+
+  rehearse:
+    name: Rehearse
+    if: *due
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-release.yml

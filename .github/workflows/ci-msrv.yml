@@ -1,0 +1,24 @@
+name: MSRV
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  msrv:
+    if: ${{ !cancelled() }}
+    name: ${{ matrix.platform }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [Linux, macOS, Windows]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: trial/check.sh "MSRV / ${{ matrix.platform }}"
