@@ -376,13 +376,18 @@ class StepTest(TestCase):
         policy = queue["APPROVED"]
         ready: dict[str, Any] = {"fork": True, "checks": {policy: Check("SUCCESS")}, "asked": True, "acceptable": True}
         self.check("START_CHECKS", **ready)
+        # The queue approves the workflows only once a maintainer has confirmed the commit.
+        self.check("APPROVE", **ready | {"checks": {}, "held": True})
+        self.check("APPROVE", **ready | {"held": True})
         for changes in (
             {"checks": {}},
             {"checks": {policy: Check("")}},
+            {"checks": {}, "held": True, "asked": False},
+            {"checks": {}, "held": True, "open_threads": True},
+            {"checks": {}, "held": True, "objected": True},
             {"asked": False},
             {"open_threads": True},
             {"objected": True},
-            {"held": True},
             # Also when the checks have passed, whatever the queue has done before.
             {"checks": REVIEWED},
             {"checks": REVIEWED | ready["checks"], "status": ACCEPTED, "open_threads": True},
@@ -402,13 +407,9 @@ class StepTest(TestCase):
         done: dict[str, Any] = {"fork": True, "checks": {queue["APPROVED"]: Check("SUCCESS")}}
         done |= {"asked": True, "acceptable": True}
         for changes, words in (
-            ({"checks": {}}, ["Approve the workflows"]),
             ({"open_threads": True}, ["resolve the conversations"]),
             ({"objected": True}, ["requests changes"]),
-            ({"held": True}, ["Approve the workflows"]),
-            # A check that failed before can pass once its workflow is approved again.
-            ({"held": True, "checks": {queue["APPROVED"]: Check("FAILURE")}}, ["Approve the workflows"]),
-            ({"checks": {}, "open_threads": True}, ["Approve the workflows", "resolve the conversations"]),
+            ({"open_threads": True, "objected": True}, ["resolve the conversations", "requests changes"]),
         ):
             with self.subTest(changes=changes):
                 step = queue["next_step"](pull_request(**done | changes), FakeRepository(), REQUIRED, NOW)
@@ -1172,6 +1173,20 @@ class WriteTest(TestCase):
         for checks, fork in product(({}, PASSED, {queue["APPROVED"]: Check("SUCCESS")}), (True, False)):
             with self.subTest(checks=checks, fork=fork):
                 expect(self.calls("START_CHECKS", run=held, checks=checks, fork=fork), [])
+
+    def test_approving_the_workflows(self) -> None:
+        """Only a run that waits is approved, and only for the commit that a maintainer has confirmed."""
+        held = {"run_attempt": 1, "status": "completed", "conclusion": "action_required", "head_sha": "head1"}
+        checking = f"statuses/head1 state=pending context=PR / Queue description=#1 into stable: {queue['CHECKING']}"
+        approved = "--method POST actions/runs/7/approve as the lander"
+        for run, expected in (
+            (held, [approved, checking]),
+            (held | {"head_sha": "older"}, [checking]),
+            (held | {"conclusion": "success"}, [checking]),
+        ):
+            with self.subTest(run=run):
+                expect(self.calls("APPROVE", run=run, fork=True), expected)
+        expect(self.calls("APPROVE", run=held, fork=True, now={"headRefOid": "newer"}), [])
 
     def test_checks_for_another_target(self) -> None:
         """Another attempt would repeat the checks for the old target, so the pull request leaves."""
@@ -2168,13 +2183,15 @@ class UpdateTest(TestCase):
         """A new run that waits for an approval counts more than an earlier result, but only for the required checks."""
         policy, pr = (queue["APPROVED"], "failure", 60), pull_request(fork=True)
         for held, expected in (
-            (".github/workflows/ci-pr-policy.yml", "PARK"),
-            (queue["FULL"], "PARK"),
+            (".github/workflows/ci-pr-policy.yml", "APPROVE"),
+            (queue["FULL"], "APPROVE"),
             (".github/workflows/issue-resolution-signal.yml", "LEAVE"),
         ):
             required = {queue["APPROVED"]}
             with self.subTest(held=held), patch.dict(globals(), {"REQUIRED": REQUIRED | required}):
                 expect(next_steps([pr], runs=[policy], held=held), [expected])
+                if expected == "APPROVE":
+                    expect(next_steps([pr], runs=[policy], held=held, confirmed=False), ["PARK"])
 
     def test_change_of_the_target(self) -> None:
         """The changes depend on the target, so the conversations are replaced, also for the same head."""

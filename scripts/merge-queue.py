@@ -441,6 +441,8 @@ class Kind(Enum):
     NOTIFY = auto()
     """Tell a person that the review is late, and go on as with HOLD."""
     UPDATE = auto()
+    APPROVE = auto()
+    """Approve the workflows of a fork, for a commit that a maintainer has confirmed."""
     START_CHECKS = auto()
     START_REVIEW = auto()
     ACCEPT = auto()
@@ -638,7 +640,7 @@ def commit_question(pr: PullRequest, files: str) -> str:
     """Return the text of the conversation that confirms which commit was reviewed."""
     return (
         f"👀 **Is commit {pr.head[:8]} fine to merge?** Look at [exactly its changes]({files}/{pr.head}). "
-        "Resolve this conversation only if you have reviewed them and agree."
+        "Resolve this conversation only if you have reviewed them and agree. This also lets the checks run."
     )
 
 
@@ -711,19 +713,19 @@ def approval_step(pr: PullRequest, now: datetime) -> Step | None:
     check = pr.checks.get(APPROVED)
     if check and check.conclusion == "CANCELLED" and now - check.ended > CANCELLED_LIMIT:
         return cancelled_step(pr, [APPROVED])
-    missing = []
-    if check is None or pr.held:
-        missing.append("Approve the workflows, in the box with the checks.")
     if not pr.asked:
         return Step(Kind.PARK, "the conversations about this commit are missing, which the next run adds")
+    missing = []
     if pr.open_threads:
-        missing.append("Look at the changes, and resolve the conversations about them.")
+        missing.append("Look at the changes, and resolve the conversations. This starts the checks as well.")
     if pr.objected:
         missing.append("Settle the review that requests changes.")
     if missing:
         return Step(Kind.PARK, "a maintainer has to look at this commit", missing=tuple(missing))
-    if check and check.conclusion in UNFINISHED:
-        return Step(Kind.PARK, "the workflows that a maintainer has approved still run")
+    if pr.held:
+        return Step(Kind.APPROVE, "a maintainer has confirmed this commit")
+    if check is None or check.conclusion in UNFINISHED:
+        return Step(Kind.PARK, "its workflows still run, or have not started")
     return None
 
 
@@ -1499,6 +1501,19 @@ class GitHub:
         self.set_status(pr, "pending", CHECKING)
         return True
 
+    def approve(self, pr: PullRequest) -> None:
+        """Approve the workflows with the required checks for the head of a fork, and for no other commit."""
+        if not self.unchanged(pr):
+            return
+        for run in self.runs(pr).values():
+            if run["conclusion"] == HELD and run["head_sha"] == pr.head:
+                self.write_as_lander(f"actions/runs/{run['id']}/approve")
+        self.set_status(pr, "pending", CHECKING)
+
+    def write_as_lander(self, path: str) -> None:
+        """Start something through the REST API of the repository, as the app that may start workflows."""
+        gh("api", "--silent", "--method", "POST", f"repos/{self.repo}/{path}", env=lander())
+
     def runs(self, pr: PullRequest) -> dict[str, dict[str, Any]]:
         """Return the latest run of each workflow with required checks for the head of a pull request."""
         pages = self.pages(f"actions/runs?head_sha={pr.head}&event=pull_request&per_page=100")
@@ -1509,7 +1524,7 @@ class GitHub:
     def start_attempt(self, run: dict[str, Any]) -> None:
         """Start another attempt of a run. The first one leaves the checks out, and later ones repeat what did not pass."""
         again = "rerun" if run["run_attempt"] == 1 else "rerun-failed-jobs"
-        gh("api", "--silent", "--method", "POST", f"repos/{self.repo}/actions/runs/{run['id']}/{again}", env=lander())
+        self.write_as_lander(f"actions/runs/{run['id']}/{again}")
 
     def remind(self, pr: PullRequest, missing: tuple[str, ...]) -> None:
         """Tell in one comment, which stays up to date, what a maintainer still has to do."""
@@ -1635,6 +1650,8 @@ class GitHub:
                     self.update(pr)
                 except ContentError as error:
                     return self.leave(pr, Step(Kind.LEAVE, str(error), actions=(UPDATE_ADVICE,)))
+            case Kind.APPROVE:
+                self.approve(pr)
             case Kind.START_CHECKS:
                 return self.start_checks(pr)
             case Kind.START_REVIEW:
