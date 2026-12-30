@@ -94,6 +94,7 @@ def next_steps(
     events: tuple[tuple[str, int], ...] = (),
     opinions: Iterable[dict[str, Any]] = (),
     confirmed: bool = True,
+    held: str = "",
 ) -> list[str]:
     """Return the kinds of the steps that the queue takes for pull requests, from what GitHub reports.
 
@@ -127,6 +128,10 @@ def next_steps(
     steps: list[str] = []
 
     def pages(path: str) -> list[Any]:
+        if "actions/runs?" in path:
+            # The last run of each workflow counts.
+            old, new = ({"path": held, "run_number": number} for number in (1, 2))
+            return [{"workflow_runs": [new | {"conclusion": "action_required"}, old | {"conclusion": "success"}]}]
         return [{"check_runs": checks} if "check-runs" in path else []]
 
     def take(_pr: object, step: Any) -> bool:  # noqa: ANN401 - the class is from the script
@@ -377,6 +382,7 @@ class StepTest(TestCase):
             {"asked": False},
             {"open_threads": True},
             {"objected": True},
+            {"held": True},
             # Also when the checks have passed, whatever the queue has done before.
             {"checks": REVIEWED},
             {"checks": REVIEWED | ready["checks"], "status": ACCEPTED, "open_threads": True},
@@ -399,6 +405,9 @@ class StepTest(TestCase):
             ({"checks": {}}, ["Approve the workflows"]),
             ({"open_threads": True}, ["resolve the conversations"]),
             ({"objected": True}, ["requests changes"]),
+            ({"held": True}, ["Approve the workflows"]),
+            # A check that failed before can pass once its workflow is approved again.
+            ({"held": True, "checks": {queue["APPROVED"]: Check("FAILURE")}}, ["Approve the workflows"]),
             ({"checks": {}, "open_threads": True}, ["Approve the workflows", "resolve the conversations"]),
         ):
             with self.subTest(changes=changes):
@@ -1489,12 +1498,13 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
             self.after(0.1, partial(self.review, pr))
 
     @override
-    def full_run(self, pr: Any) -> dict[str, Any]:
+    def runs(self, pr: Any) -> dict[str, dict[str, Any]]:
         """Return the run that the push of the head has started."""
         found = self.prs[pr.number]
         running = any(run["conclusion"] is None for run in found.runs if run["name"] != REVIEW_CHECK[0])
         status = "in_progress" if running else "completed"
-        return {"number": pr.number, "conclusion": "skipped", "display_title": "Checks for stable", "status": status}
+        run = {"number": pr.number, "conclusion": "skipped", "display_title": "Checks for stable", "status": status}
+        return {queue["FULL"]: run}
 
     @override
     def start_attempt(self, run: dict[str, Any]) -> None:
@@ -2153,6 +2163,18 @@ class UpdateTest(TestCase):
             for opinions in ([], [opinion]):
                 with self.subTest(confirmed=confirmed, opinions=opinions):
                     expect(next_steps([pr], runs=[policy], opinions=opinions, confirmed=confirmed), [expected])
+
+    def test_workflow_that_waits(self) -> None:
+        """A new run that waits for an approval counts more than an earlier result, but only for the required checks."""
+        policy, pr = (queue["APPROVED"], "failure", 60), pull_request(fork=True)
+        for held, expected in (
+            (".github/workflows/ci-pr-policy.yml", "PARK"),
+            (queue["FULL"], "PARK"),
+            (".github/workflows/issue-resolution-signal.yml", "LEAVE"),
+        ):
+            required = {queue["APPROVED"]}
+            with self.subTest(held=held), patch.dict(globals(), {"REQUIRED": REQUIRED | required}):
+                expect(next_steps([pr], runs=[policy], held=held), [expected])
 
     def test_change_of_the_target(self) -> None:
         """The changes depend on the target, so the conversations are replaced, also for the same head."""

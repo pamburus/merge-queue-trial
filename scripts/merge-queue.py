@@ -105,8 +105,12 @@ STATUS = "PR / Queue"
 # run, which names the target that the results are for.
 FULL = ".github/workflows/ci-full.yml"
 FULL_TITLE = "Checks for {}"
+# The workflows with the required checks. Others can wait for an approval without any harm.
+CHECKED = {FULL, ".github/workflows/ci-basic.yml", ".github/workflows/ci-pr-policy.yml"}
 # A result of the gate counts only for the acceptance that it was made with.
 GATE: Key = ("Performance / Gate", 15368)
+# The conclusion of a run that waits for the approval of a maintainer.
+HELD = "action_required"
 ACCEPTANCE_LABEL = "perf-regression-accepted"
 REVIEW_LABEL = "queue: review"
 SKIP_LABEL = "queue: skip review"
@@ -397,6 +401,8 @@ class PullRequest:
     """When the queue asked for a review of the head, in order."""
     notified: bool = False
     """Whether a person knows that the review is late."""
+    held: bool = False
+    """Whether required checks of a fork wait until a maintainer approves their workflows."""
     objected: bool = False
     """Whether somebody with write access has requested changes."""
     asked: bool = False
@@ -706,7 +712,7 @@ def approval_step(pr: PullRequest, now: datetime) -> Step | None:
     if check and check.conclusion == "CANCELLED" and now - check.ended > CANCELLED_LIMIT:
         return cancelled_step(pr, [APPROVED])
     missing = []
-    if check is None:
+    if check is None or pr.held:
         missing.append("Approve the workflows, in the box with the checks.")
     if not pr.asked:
         return Step(Kind.PARK, "the conversations about this commit are missing, which the next run adds")
@@ -742,12 +748,12 @@ def failure_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> St
     failed = [key for key, check in known.items() if check.conclusion not in PASSED | UNFINISHED]
     if failed:
         actions = ["Push a fix.", "Rerun the failed jobs, if the failure has nothing to do with the change."]
+        if failed == [APPROVED]:
+            actions = ["Do what its log says, such as adding a line `Issue: none` to the description."]
         if GATE in failed:
             actions.append(
                 f"If the slowdown is intended, add the label `{ACCEPTANCE_LABEL}`. It starts the gate again."
             )
-        if APPROVED in failed:
-            actions.append("If the description lacks something, such as a line `Issue: none`, add it.")
         # A missing check was maybe never started, so nothing is known to come.
         running = any(not check.conclusion for check in known.values())
         return Step(Kind.LEAVE, "these checks failed", links(pr, failed), tuple(actions), running)
@@ -1189,6 +1195,7 @@ class GitHub:
         return replace(
             pr,
             # GitHub gives the last approval or objection of each person who may write to the repository.
+            held=any(run["conclusion"] == HELD for run in self.runs(pr).values()),
             objected=objects(found["latestOpinionatedReviews"]["nodes"]),
             asked=bool(current),
             acceptable=acceptable(self.changes(pr)),
@@ -1474,10 +1481,10 @@ class GitHub:
         required = self.required(pr.target) - {REVIEW}
         if not self.unchanged(pr):
             return True
-        run = self.full_run(pr)
+        run = self.runs(pr).get(FULL)
         # Another attempt needs no approval, so the queue must never start one for a commit that nobody has approved.
         # The checks do not tell, because they can come from another pull request with the same commit.
-        if run and run["conclusion"] == "action_required":
+        if run and run["conclusion"] == HELD:
             print(f"#{pr.number}: a maintainer has to approve its workflows first")
             return True
         if run and run["display_title"] != FULL_TITLE.format(pr.target):
@@ -1492,11 +1499,12 @@ class GitHub:
         self.set_status(pr, "pending", CHECKING)
         return True
 
-    def full_run(self, pr: PullRequest) -> dict[str, Any] | None:
-        """Return the latest run of the expensive checks for the head of a pull request."""
+    def runs(self, pr: PullRequest) -> dict[str, dict[str, Any]]:
+        """Return the latest run of each workflow with required checks for the head of a pull request."""
         pages = self.pages(f"actions/runs?head_sha={pr.head}&event=pull_request&per_page=100")
-        runs = [run for page in pages for run in page["workflow_runs"] if run["path"].split("@")[0] == FULL]
-        return max(runs, key=lambda run: int(run["run_number"]), default=None)
+        runs = sorted((run for page in pages for run in page["workflow_runs"]), key=lambda run: int(run["run_number"]))
+        latest = {run["path"].split("@")[0]: run for run in runs}
+        return {path: run for path, run in latest.items() if path in CHECKED}
 
     def start_attempt(self, run: dict[str, Any]) -> None:
         """Start another attempt of a run. The first one leaves the checks out, and later ones repeat what did not pass."""
