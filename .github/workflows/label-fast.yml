@@ -9,4 +9,4 @@ jobs:
     name: Test / Other
     runs-on: ubuntu-latest
     steps:
-      - run: echo fast
+      - run: echo faster
