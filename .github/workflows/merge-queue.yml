@@ -58,7 +58,7 @@ jobs:
       name: automation
       deployment: false
     permissions:
-      actions: read
+      actions: write
     outputs:
       timer: ${{ steps.timer.outputs.timer }}
     steps:
@@ -103,6 +103,7 @@ jobs:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
           AUTOMERGE_TOKEN: ${{ steps.generate-automerge-token.outputs.token }}
           DRY_RUN: ${{ inputs.dry-run }}
+          RERUN_TOKEN: ${{ github.token }}
         run: |
           git config user.name "test-mns[bot]"
           git config user.email "374539518+test-mns[bot]@users.noreply.github.com"
