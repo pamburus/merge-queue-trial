@@ -16,5 +16,8 @@
   ],
   "sync-master-automation.yml": [
     "sync"
+  ],
+  "trial-app.yml": [
+    "act"
   ]
 }
