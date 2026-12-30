@@ -9,11 +9,19 @@ if [[ ! "$number" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 
+close_pr() {
+    gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=closed
+}
+
+comment() {
+    gh api --silent --method POST "repos/$repo/issues/$number/comments" -f body="$1"
+}
+
 # Screen only new submissions. Read the live PR so a closed submission is left alone.
 submission() {
     gh api "repos/$repo/pulls/$number" --jq '
         select(.state == "open" and .user.type == "User" and
-            (.author_association | IN("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "NONE")))
+            (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR") | not))
         | {author: .user.id, updated_at, body: (.body // "")}'
 }
 
@@ -108,7 +116,7 @@ if [[ ${3:-} == screen ]]; then
         .[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- hl-assignment -->"))) | .id')
     if [[ -z "$notice" ]]; then
         check_assignment before-write
-        gh api --silent --method POST "repos/$repo/issues/$number/comments" -f body="<!-- hl-assignment -->
+        comment "<!-- hl-assignment -->
 Thanks for your interest in hl! We reserve most issues for maintainer work. For a first contribution, please ask on an issue and wait for a maintainer to assign it to you. Include a separate \`Closes: #N\` or \`Issue: #N\` line for each assigned issue in the description.
 
 We couldn't confirm that every listed issue is open and assigned to you. If an issue closed while you worked, ask there whether the fix is still needed. Once your assignment is confirmed, update the description and reply here so a maintainer can reopen this pull request. If we missed an approval, please let us know here.
@@ -116,7 +124,7 @@ We couldn't confirm that every listed issue is open and assigned to you. If an i
 See [First-time contributors](https://github.com/$repo/blob/master/CONTRIBUTING.md#first-time-contributors)."
     fi
     check_assignment before-write
-    gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=closed
+    close_pr
     exit 0
 fi
 
@@ -134,27 +142,24 @@ fi
 
 # Use REST endpoints covered by the App token's pull-requests permission.
 if [[ "$same_repo" == true && ( "$head_ref" == develop || "$head_ref" == stable || "$head_ref" == release/* ) ]]; then
-    gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=closed
-    gh api --silent --method POST "repos/$repo/issues/$number/comments" \
-        -f body="The \`master\` branch receives product changes through releases. Changes from \`$head_ref\` reach it with the next release, so this pull request is closed."
+    close_pr
+    comment "The \`master\` branch receives product changes through releases. Changes from \`$head_ref\` reach it with the next release, so this pull request is closed."
 else
     # GitHub accepts only one open pull request from a branch to a target.
     other=$(gh api --method GET "repos/$repo/pulls" -f state=open -f base=develop -f head="$head_label" \
         --jq '.[0].number // empty')
     if [[ -n "$other" ]]; then
-        gh api --silent --method POST "repos/$repo/issues/$number/comments" \
-            -f body="Pull request #$other already brings the changes of this branch to \`develop\`, so this one is closed. New commits on the branch appear there."
-        gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=closed
+        comment "Pull request #$other already brings the changes of this branch to \`develop\`, so this one is closed. New commits on the branch appear there."
+        close_pr
         exit 0
     fi
     gh api --silent --method PATCH "repos/$repo/pulls/$number" -f base=develop
-    gh api --silent --method POST "repos/$repo/issues/$number/comments" \
-        -f body="The base branch has been changed to \`develop\`. The \`master\` branch receives product changes through releases and reserves direct pull requests for default-branch automation."
+    comment "The base branch has been changed to \`develop\`. The \`master\` branch receives product changes through releases and reserves direct pull requests for default-branch automation."
     # The checks that have started are for master. A branch that is behind gets new ones with its next update. For any
     # other one, only opening the pull request again starts them.
     behind=$(gh api "repos/$repo/compare/develop...$head_sha?per_page=1" --jq .behind_by)
     if [[ "$behind" == 0 ]]; then
-        gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=closed
+        close_pr
         for pause in 2 5 10 0; do
             if gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=open; then
                 exit 0

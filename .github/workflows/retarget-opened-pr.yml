@@ -36,11 +36,8 @@ jobs:
           persist-credentials: false
 
       - name: Check first contribution
-        run: |
-          echo "The event says: $ASSOCIATION"
-          bash build/ci/retarget-prs.sh "${REPO:?}" "${PR_NUMBER:?}" screen
+        run: bash build/ci/retarget-prs.sh "${REPO:?}" "${PR_NUMBER:?}" screen
         env:
-          ASSOCIATION: ${{ github.event.pull_request.author_association }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
