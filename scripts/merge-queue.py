@@ -1477,8 +1477,7 @@ class GitHub:
         if run and run["status"] == "completed" and (len(known) < len(required) or "CANCELLED" in known):
             # Later attempts repeat only what did not pass.
             again = "rerun" if run["run_attempt"] == 1 else "rerun-failed-jobs"
-            token = os.environ["RERUN_TOKEN"]
-            gh("api", "--silent", "--method", "POST", f"repos/{self.repo}/actions/runs/{run['id']}/{again}", env={**os.environ, "GH_TOKEN": token})
+            gh("api", "--silent", "--method", "POST", f"repos/{self.repo}/actions/runs/{run['id']}/{again}", env=lander())
             print(f"#{pr.number}: {again} of run {run['id']}, attempt {run['run_attempt']}")
         # The status comes last, so that a run that is interrupted before it starts the checks again.
         self.set_status(pr, "pending", CHECKING)

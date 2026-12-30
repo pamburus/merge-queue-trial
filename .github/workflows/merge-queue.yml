@@ -58,7 +58,7 @@ jobs:
       name: automation
       deployment: false
     permissions:
-      actions: write
+      actions: read
     outputs:
       timer: ${{ steps.timer.outputs.timer }}
     steps:
@@ -84,6 +84,8 @@ jobs:
         with:
           client-id: ${{ secrets.AUTOMERGE_APP_CLIENT_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+          # GitHub reports the end of a run that the token of the workflow has started to no other workflow.
+          permission-actions: write
           permission-contents: write
           permission-pull-requests: write
 
@@ -103,7 +105,6 @@ jobs:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
           AUTOMERGE_TOKEN: ${{ steps.generate-automerge-token.outputs.token }}
           DRY_RUN: ${{ inputs.dry-run }}
-          RERUN_TOKEN: ${{ github.token }}
         run: |
           git config user.name "test-mns[bot]"
           git config user.email "374539518+test-mns[bot]@users.noreply.github.com"
