@@ -38,6 +38,7 @@
     ".github/workflows/nix-update.yml",
     ".github/workflows/perf-gate-acceptance.yml",
     ".github/workflows/perf-gate-report.yml",
+    ".github/workflows/trial-app.yml",
     ".github/workflows/retarget-opened-pr.yml",
     ".github/workflows/security-update.yml",
     ".github/workflows/sync-master-automation.yml",
