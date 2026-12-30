@@ -101,13 +101,17 @@ type Key = tuple[str, int]
 
 # A ruleset has to require the status by this name.
 STATUS = "PR / Queue"
-# The workflow whose run for a pull request starts the expensive checks in its second attempt, and the title of the run,
-# which names the target that the results are for.
+# The workflow whose run for a pull request starts the expensive checks in its second attempt.
 FULL = ".github/workflows/ci-full.yml"
-FULL_TITLE = "Checks for {}"
+# The titles of the runs whose results depend on the target, with the number of the pull request and the target.
+TITLES = {
+    FULL: "Checks for #{} into {}",
+    ".github/workflows/ci-pr-policy.yml": "Policy for #{} into {}",
+}
+ACTIONS = 15368
 RUN_URL = re.compile(r"/actions/runs/([0-9]+)/")
 # A result of the gate counts only for the acceptance that it was made with.
-GATE: Key = ("Performance / Gate", 15368)
+GATE: Key = ("Performance / Gate", ACTIONS)
 # The conclusion of a run that waits for the approval of a maintainer.
 HELD = "action_required"
 ACCEPTANCE_LABEL = "perf-regression-accepted"
@@ -136,7 +140,7 @@ LEFT = "Left the queue, see the comment"
 # Begins the comment about it.
 LEFT_COMMENT = "This pull request left the merge queue"
 # A check that runs with each pull request, and so for a fork only after a maintainer has approved its workflows.
-APPROVED: Key = ("PR / Policy", 15368)
+APPROVED: Key = ("PR / Policy", ACTIONS)
 APP = "test-mns"
 # The files that need a careful look in a pull request of a fork, by their kind. The first match wins. Any other file
 # that is not ordinary needs a look as well.
@@ -418,7 +422,7 @@ class PullRequest:
     """Whether a person knows that the review is late."""
     run: Run | None = None
     moved: bool = False
-    """Whether the expensive checks have run only for another target."""
+    """Whether checks that depend on the target have run, but not for this pull request and its target."""
     held: bool = False
     """Whether workflows wait until a maintainer approves them."""
     objected: bool = False
@@ -596,12 +600,15 @@ def is_from(run: dict[str, Any], pr: PullRequest) -> bool:
 def belongs(run: dict[str, Any], pr: PullRequest) -> bool:
     """Tell whether a run for the head of a pull request is one of its own.
 
-    Anyone can open another pull request with the same commit, and a branch can have one to each of several targets. Of
-    the expensive checks, only a run for this target counts. While it waits for an approval, its title does not tell.
+    Anyone can open another pull request with the same commit, and a branch can have one to each of several targets. A
+    result that depends on the target counts only when the title of its run names the pull request and the target. While
+    a run waits for an approval, GitHub does not tell its title yet, and for a fork never its pull request.
     """
-    if not is_from(run, pr):
+    numbers = {found["number"] for found in run.get("pull_requests") or ()}
+    if not is_from(run, pr) or (numbers and pr.number not in numbers):
         return False
-    return workflow(run) != FULL or run["conclusion"] == HELD or run["display_title"] == FULL_TITLE.format(pr.target)
+    title = TITLES.get(workflow(run))
+    return title is None or run["conclusion"] == HELD or run["display_title"] == title.format(pr.number, pr.target)
 
 
 def own_runs(runs: Iterable[dict[str, Any]], pr: PullRequest) -> dict[str, dict[str, Any]]:
@@ -620,18 +627,21 @@ def full_run(own: dict[str, dict[str, Any]]) -> Run | None:
 def own_checks(
     checks: Iterable[dict[str, Any]], runs: Iterable[dict[str, Any]], pr: PullRequest
 ) -> list[dict[str, Any]]:
-    """Return the checks of a commit without those that are from another pull request or for another target.
+    """Return the checks of a commit that count for a pull request.
 
-    GitHub shows them all on each pull request with the commit. Of the expensive checks, it counts only the latest run.
+    GitHub shows them all on each pull request with the commit. One of GitHub Actions counts only when it comes from a
+    run that is known to belong to this one, and of the expensive checks only the latest run counts, as for GitHub. What
+    other apps report is about the commit.
     """
     runs = list(runs)
     full = own_runs(runs, pr).get(FULL)
-    others = {run["id"] for run in runs if not belongs(run, pr) or (full and workflow(run) == FULL and run != full)}
-    return [
-        check
-        for check in checks
-        if not (found := RUN_URL.search(check.get("html_url") or "")) or int(found[1]) not in others
-    ]
+    own = {run["id"] for run in runs if belongs(run, pr) and (workflow(run) != FULL or run == full)}
+
+    def counts(check: dict[str, Any]) -> bool:
+        found = RUN_URL.search(check.get("html_url") or "")
+        return check["app"]["id"] != ACTIONS or (found is not None and int(found[1]) in own)
+
+    return [check for check in checks if counts(check)]
 
 
 def objects(reviews: Iterable[dict[str, Any]]) -> bool:
@@ -830,7 +840,8 @@ def target_step(pr: PullRequest, now: datetime) -> Step | None:
         return Step(Kind.START_CHECKS, "its run for this target is not there yet")
     if not pr.waited(now, START_LIMIT):
         return Step(Kind.PARK, "its run for this target is not there yet")
-    return Step(Kind.LEAVE, "its checks have run for another target", actions=(NEW_RUN_ADVICE,))
+    reason = "its checks have not run for this pull request and target, only for the same branch"
+    return Step(Kind.LEAVE, reason, actions=(NEW_RUN_ADVICE,))
 
 
 def cancelled_step(pr: PullRequest, keys: Iterable[Key]) -> Step:
@@ -939,7 +950,7 @@ def needs_attempt(pr: PullRequest, required: frozenset[Key]) -> bool:
     """
     if pr.run is None or not pr.run.ended:
         return False
-    missing = any(key not in pr.checks for key in required if key[1] == GATE[1])
+    missing = any(key not in pr.checks for key in required if key[1] == ACTIONS)
     cancelled = {key for key in required & pr.checks.keys() if pr.checks[key].conclusion == "CANCELLED"}
     return missing or GATE in cancelled or (bool(cancelled) and not pr.run.good)
 
@@ -1312,7 +1323,7 @@ class GitHub:
         pr = replace(
             pr,
             run=full_run(own),
-            moved=FULL not in own and any(workflow(run) == FULL and is_from(run, pr) for run in runs),
+            moved=any(workflow(run) in TITLES.keys() - own.keys() and is_from(run, pr) for run in runs),
             held=any(run["conclusion"] == HELD for run in own.values()),
         )
         return replace(with_history(pr, statuses), checks=checks), timeline
@@ -1322,20 +1333,33 @@ class GitHub:
         pr, timeline = self.checked(pr, now)
         found = self.reviews(pr)
         threads = found["reviewThreads"]["nodes"]
-        current = [thread for same, thread in asked_in(threads, pr) if same] if pr.fork else []
         pr = replace(
             pr,
-            open_threads=any(not thread["isResolved"] for thread in threads if thread not in current),
+            open_threads=any(not thread["isResolved"] for thread in threads),
             unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.skipped(timeline)),
         )
+        return replace(self.judged(pr, found), acceptable=acceptable(self.changes(pr))) if pr.fork else pr
+
+    def still_confirmed(self, pr: PullRequest) -> bool:
+        """Tell whether a maintainer has not taken back the confirmation of a fork since the queue has looked."""
         if not pr.fork:
-            return pr
+            return True
+        now = self.judged(pr, self.reviews(pr))
+        if now.asked and not unconfirmed(now):
+            return True
+        print(f"#{pr.number}: its commit is not confirmed any more, so the next run looks at it again")
+        return False
+
+    def judged(self, pr: PullRequest, found: dict[str, Any]) -> PullRequest:
+        """Return a pull request of a fork with what maintainers have decided about it."""
+        threads = found["reviewThreads"]["nodes"]
+        current = [thread for same, thread in asked_in(threads, pr) if same]
         return replace(
             pr,
+            open_threads=any(not thread["isResolved"] for thread in threads if thread not in current),
             # GitHub gives the last opinion of each person who may write to the repository.
             objected=objects(found["latestOpinionatedReviews"]["nodes"]),
             asked=bool(current),
-            acceptable=acceptable(self.changes(pr)),
             confirmed=bool(current) and all(self.settled(thread) for thread in current),
         )
 
@@ -1600,7 +1624,7 @@ class GitHub:
 
     def accept(self, pr: PullRequest) -> None:
         """Let auto-merge merge a pull request, unless somebody has just changed it."""
-        if self.unchanged(pr):
+        if self.unchanged(pr) and self.still_confirmed(pr):
             self.set_status(pr, "success", ACCEPTED)
 
     def add_label(self, pr: PullRequest, label: str) -> None:
@@ -1632,8 +1656,11 @@ class GitHub:
             self.write(f"actions/runs/{run.number}/rerun", "--method", "POST", env=lander())
 
     def approve(self, pr: PullRequest) -> None:
-        """Approve the workflows that wait for the head of a fork, and for no other commit."""
-        if not self.unchanged(pr):
+        """Approve the workflows that wait for the branch and the head of a fork, and for no other commit.
+
+        If the branch has another pull request with this commit, its workflows can be among them.
+        """
+        if not self.unchanged(pr) or not self.still_confirmed(pr):
             return
         for run in own_runs(self.runs(pr), pr).values():
             # The runs are those of the head, which this makes sure of once more.
