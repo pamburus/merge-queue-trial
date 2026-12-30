@@ -172,16 +172,15 @@ The base branch is changed to \`develop\`. The \`master\` branch receives produc
     gh api --silent --method PATCH "repos/$repo/pulls/$number" -f base=develop
 fi
 
-# The checks that have started are for master. A branch that is behind gets new ones with its next update. For any other
-# one, only opening the pull request again starts them.
-behind=$(gh api "repos/$repo/compare/develop...$head_sha?per_page=1" --jq .behind_by)
-[[ "$behind" == 0 ]] || exit 0
 if [[ "$state" == closed ]]; then
-    # Somebody else may have closed it since.
+    # An earlier attempt has closed it to open it again, unless somebody else has closed it since.
     closer=$(gh api "repos/$repo/issues/$number" --jq '.closed_by.type // empty')
     [[ "$closer" == Bot ]] || exit 0
 else
-    [[ "$(gh api "repos/$repo/pulls/$number" --jq .state)" == open ]] || exit 0
+    # The checks that have started are for master. A branch that is behind gets new ones with its next update. For any
+    # other one, only opening the pull request again starts them.
+    behind=$(gh api "repos/$repo/compare/develop...$head_sha?per_page=1" --jq .behind_by)
+    [[ "$behind" == 0 && "$(gh api "repos/$repo/pulls/$number" --jq .state)" == open ]] || exit 0
     close_pr
 fi
 for pause in 2 5 10 0; do

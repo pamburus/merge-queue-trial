@@ -34,9 +34,13 @@ REVIEW, SKIP = queue["REVIEW_LABEL"], queue["SKIP_LABEL"]
 REVIEW_CHECK = queue["REVIEW"]
 PAIRS = json.loads(queue["PAIRS"].read_text(encoding="utf-8"))
 
+# The minutes of an attempt that GitHub does not finish.
+NEVER_ENDS = 10**5
 NOW = datetime(2026, 12, 27, 12, tzinfo=UTC)
 LONG_AGO = queue["LONG_AGO"]
-LINT, BUILD = ("Lint", 1), ("Build", 1)
+# Both are from GitHub Actions, as the gate is.
+ACTIONS = queue["GATE"][1]
+LINT, BUILD = ("Lint", ACTIONS), ("Build", ACTIONS)
 REQUIRED = frozenset({LINT, BUILD, REVIEW_CHECK})
 PASSED = {LINT: Check("SUCCESS"), BUILD: Check("SUCCESS")}
 REVIEWED = PASSED | {REVIEW_CHECK: Check("SUCCESS")}
@@ -359,9 +363,15 @@ class StepTest(TestCase):
 
     def test_checks_for_another_target(self) -> None:
         """Results that compare with another target count for nothing, however good they are."""
-        for state in (None, status("CHECKING"), ACCEPTED):
+        for state, step in (
+            # GitHub may not list the run for this target yet, such as right after a reopening.
+            (None, "START_CHECKS"),
+            (ACCEPTED, "START_CHECKS"),
+            (status("CHECKING"), "PARK"),
+            (status("CHECKING", 11), "LEAVE"),
+        ):
             with self.subTest(state=state):
-                self.check("LEAVE", moved=True, status=state, checks=REVIEWED)
+                self.check(step, moved=True, status=state, checks=REVIEWED)
         # The target may have moved since, so an update comes first and brings new checks.
         self.check("UPDATE", behind=True, moved=True, checks=PASSED)
 
@@ -372,6 +382,10 @@ class StepTest(TestCase):
             self.check(step, run=old)
             # It needs none when all checks have passed.
             self.check("ACCEPT", run=old, checks=REVIEWED)
+            again = replace(old, attempt=2, good=True)
+            self.check("START_CHECKS", run=again, checks=PASSED | {BUILD: Check("")})
+            # One that was accepted can lack a check that is required only since then.
+            self.check(step, run=replace(old, attempt=2), status=ACCEPTED, checks={LINT: Check("SUCCESS")})
 
     def test_approval_of_other_workflows(self) -> None:
         """GitHub can hold back the workflows of a bot too, and nothing may stand still without a word then."""
@@ -387,11 +401,19 @@ class StepTest(TestCase):
         expect((step.kind.name, step.final), ("LEAVE", True))
 
     def test_first_attempt(self) -> None:
-        """The checks start once the first attempt has ended, also when the queue has looked too early before."""
-        for state in (None, status("CHECKING")):
-            for ended, step in ((False, "WAIT"), (True, "START_CHECKS")):
-                with self.subTest(state=state, ended=ended):
-                    self.check(step, run=Run(1, 1, ended, created=NOW), status=state)
+        """The checks start once the first attempt has ended, and nothing waits for that without a limit."""
+        for state, ended, step in (
+            (None, False, "START_CHECKS"),
+            (None, True, "START_CHECKS"),
+            (status("CHECKING"), False, "WAIT"),
+            # The queue has looked too early before, or GitHub has refused the attempt.
+            (status("CHECKING"), True, "START_CHECKS"),
+            (status("CHECKING", 11), False, "PARK"),
+            (status("CHECKING", 200), False, "LEAVE"),
+            (status("CHECKING", 200), True, "LEAVE"),
+        ):
+            with self.subTest(state=state, ended=ended):
+                self.check(step, run=Run(1, 1, ended, created=NOW), status=state)
         self.check("WAIT", run=Run(1, 2, ended=False, created=NOW), status=status("CHECKING"))
 
     def test_check_that_runs_again(self) -> None:
@@ -440,8 +462,13 @@ class StepTest(TestCase):
         # The queue approves the workflows only once a maintainer has confirmed the commit.
         self.check("APPROVE", **ready | {"checks": {}, "held": True})
         self.check("APPROVE", **ready | {"held": True})
+        # Without a run that waits, only the time limit can end it, such as when GitHub has given up the runs.
+        for minutes, step in ((None, "APPROVE"), (5, "PARK"), (200, "LEAVE")):
+            state = minutes and status("CHECKING", minutes)
+            for checks in ({}, REVIEWED):
+                with self.subTest(minutes=minutes, checks=checks):
+                    self.check(step, **ready | {"checks": checks, "status": state})
         waiting: tuple[dict[str, Any], ...] = (
-            {"checks": {}},
             {"checks": {policy: Check("")}},
             {"checks": {}, "held": True, "asked": False},
             {"checks": {}, "held": True, "confirmed": False},
@@ -452,7 +479,6 @@ class StepTest(TestCase):
             {"open_threads": True},
             {"objected": True},
             # Also when the checks have passed, whatever the queue has done before.
-            {"checks": REVIEWED},
             {"checks": REVIEWED | ready["checks"], "status": ACCEPTED, "confirmed": False},
         )
         for changes in waiting:
@@ -744,7 +770,7 @@ class ReadTest(TestCase):
     def test_latest_attempt_that_ran(self) -> None:
         """A later attempt replaces the result, but one that was skipped does not."""
 
-        def attempt(name: str, conclusion: str | None, minute: int, app: int = 1) -> dict[str, object]:
+        def attempt(name: str, conclusion: str | None, minute: int, app: int = ACTIONS) -> dict[str, object]:
             started = f"2026-12-27T10:0{minute}:00Z" if minute else None
             return {
                 "name": name,
@@ -801,7 +827,13 @@ class ReadTest(TestCase):
         def passed(number: int, name: str = "Build") -> dict[str, Any]:
             url = f"https://github.com/o/r/actions/runs/{number}/job/1"
             times = {"started_at": f"2026-12-27T10:00:0{number}Z", "completed_at": f"2026-12-27T10:01:0{number}Z"}
-            return {"name": name, "app": {"id": 1}, "conclusion": "success", "output": {}, "html_url": url} | times
+            return {
+                "name": name,
+                "app": {"id": ACTIONS},
+                "conclusion": "success",
+                "output": {},
+                "html_url": url,
+            } | times
 
         for runs, number, moved, waits, checks in (
             ([own], 3, False, False, [BUILD]),
@@ -839,7 +871,7 @@ class ReadTest(TestCase):
             ([run_of(pr, 3), run_of(sibling, 4)], None, "START_CHECKS"),
             # It was opened again after its checks had passed for another target.
             ([run_of(sibling, 3, **good), run_of(pr, 4)], 3, "START_CHECKS"),
-            ([run_of(sibling, 3, **good)], 3, "LEAVE"),
+            ([run_of(sibling, 3, **good)], 3, "START_CHECKS"),
             ([run_of(pr, 3, **good)], 3, "START_REVIEW"),
             ([run_of(pr, 3, **old)], None, "LEAVE"),
         ):
@@ -882,7 +914,7 @@ class ReadTest(TestCase):
                 return json.dumps([[item | {"context": context, "state": "success"}] for context in contexts])
             if "actions/runs?" in args[-1]:
                 return json.dumps([{"workflow_runs": []}])
-            run = {"output": {"title": None}, "started_at": "2026-12-27T10:00:00Z", "app": {"id": 1}}
+            run = {"output": {"title": None}, "started_at": "2026-12-27T10:00:00Z", "app": {"id": ACTIONS}}
             results = (("Lint", "success"), ("Build", "failure"))
             return json.dumps(
                 [{"check_runs": [run | {"name": name, "conclusion": result}]} for name, result in results]
@@ -1268,9 +1300,7 @@ class WriteTest(TestCase):
         with (
             environment,
             patch.dict(GitHub.take.__globals__, {"output": record}),
-            patch.object(
-                github, "required", return_value=REQUIRED | ({queue["GATE"]} & changes.get("checks", {}).keys())
-            ),
+            patch.object(github, "required", return_value=REQUIRED),
             patch("builtins.print"),
         ):
             try:
@@ -1286,32 +1316,38 @@ class WriteTest(TestCase):
         pending = "statuses/head1 state=pending context=PR / Queue description=#1 into stable: Waiting for the "
         first: dict[str, object] = {}
         failed, good = ({"run_attempt": 2, "conclusion": conclusion} for conclusion in ("failure", "success"))
-        # The status comes last, so that the next run starts the checks when this one could not.
-        started, again = (
-            [f"actions/runs/7/{kind} --method POST as the lander", f"{pending}checks"]
-            for kind in ("rerun", "rerun-failed-jobs")
-        )
-        gate = queue["GATE"]
+        # The status comes first, because the time limits count from it.
+        waits = [f"{pending}checks"]
+        started = [*waits, "actions/runs/7/rerun --method POST as the lander"]
+        gate, codecov = queue["GATE"], ("codecov/patch", 254)
         for run, checks, expected in (
             (first, {}, started),
             (first, {LINT: Check("SUCCESS")}, started),
-            (failed, PASSED | {BUILD: Check("CANCELLED")}, again),
+            (failed, PASSED | {BUILD: Check("CANCELLED")}, started),
             # What is missing can still come from the attempt that runs, and GitHub refuses another one.
-            (first | {"status": "in_progress", "conclusion": None}, {}, started[1:]),
-            (failed | {"status": "queued", "conclusion": None}, {LINT: Check("")}, started[1:]),
-            (failed, PASSED | {BUILD: Check("")}, started[1:]),
-            (failed, PASSED | {BUILD: Check("FAILURE")}, started[1:]),
-            (failed, PASSED, started[1:]),
-            # Without a failed job, GitHub has nothing to repeat. The missing check comes from elsewhere.
-            (good, {LINT: Check("SUCCESS")}, started[1:]),
-            (good, PASSED | {BUILD: Check("CANCELLED")}, started[1:]),
-            # The gate has passed before its label was removed.
+            (first | {"status": "in_progress", "conclusion": None}, {}, waits),
+            (failed | {"status": "queued", "conclusion": None}, {LINT: Check("")}, waits),
+            (failed, PASSED | {BUILD: Check("")}, waits),
+            (failed, PASSED | {BUILD: Check("FAILURE")}, waits),
+            (failed, PASSED, waits),
+            # Somebody has repeated only one of the jobs.
+            (good, {LINT: Check("SUCCESS")}, started),
+            # The cancelled one is of another workflow.
+            (good, PASSED | {BUILD: Check("CANCELLED")}, waits),
+            # What another app reports comes by itself.
+            (good, PASSED | {codecov: None}, waits),
+            # The gate has passed before its label was removed, whatever else has failed.
             (good, PASSED | {gate: Check("CANCELLED")}, started),
+            (failed, PASSED | {gate: Check("CANCELLED")}, started),
             # Such as those of a pull request from before, which run without the queue.
-            (None, {}, started[1:]),
+            (None, {}, waits),
         ):
-            with self.subTest(run=run, checks=checks):
-                expect(self.calls("START_CHECKS", run=run, checks=checks), expected)
+            known = {key: check for key, check in checks.items() if check}
+            required = REQUIRED | (checks.keys() & {gate, codecov})
+            with self.subTest(run=run, checks=checks), patch.dict(globals(), {"REQUIRED": required}):
+                expect(self.calls("START_CHECKS", run=run, checks=known), expected)
+                # The time limit goes on when GitHub has refused the attempt before.
+                expect(self.calls("START_CHECKS", run=run, checks=known, status=status("CHECKING")), expected[1:])
         expect(self.calls("START_CHECKS", now={"headRefOid": "newer"}), [])
         add = f"issues/1/labels labels[]={REVIEW}"
         expect(self.calls("START_REVIEW"), [f"{pending}review", add])
@@ -1817,7 +1853,7 @@ class SimulationTest(TestCase):
             expect(course.skip is not None or used[-1] in {"success", "nothing"}, expected=True)
         elif not pr.enabled:
             expect(left, 1)
-            bad = course.checks not in {"success", "replaced"} or not course.mergeable
+            bad = course.checks not in {"success", "replaced"} or not course.mergeable or course.first == NEVER_ENDS
             expect(bad or used[-1] in {"too many", "error"}, expected=True)
         elif waiting:
             # Only a review can take forever, unless a maintainer has decided to skip it, and somebody knows of it.
@@ -1851,7 +1887,7 @@ class SimulationTest(TestCase):
 
     def test_first_attempt_that_still_runs(self) -> None:
         """The turn of a pull request can come before its first attempt has ended, which must not lose the checks."""
-        for first, moves in product((0.05, 1, 20, 40), (0, 1)):
+        for first, moves in product((0.05, 1, 20, 40, NEVER_ENDS), (0, 1)):
             self.check(Course(first=first, moves=moves))
             self.check(Course(first=first, moves=moves), Course(first=first))
 

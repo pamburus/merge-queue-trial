@@ -225,13 +225,13 @@ for step in 1 2 3; do
     [[ "$(jq -r '[.state, .base.ref] | join(" ")' "$test_dir/14.json")" == 'open develop' ]]
     [[ "$(jq length "$test_dir/routed") $(grep -c opened "$test_dir/opened")" == '1 1' ]]
 done
-# The same when it was left closed, unless a person has closed it.
+# The same when it was left closed, even if develop has moved on since, unless a person has closed it.
 for closer in Bot User; do
     start_routing
     bash "$script" owner/hl 14
     jq '.state = "closed"' "$test_dir/14.json" > "$test_dir/changed"
     mv "$test_dir/changed" "$test_dir/14.json"
-    CLOSED_BY=$closer GITHUB_RUN_ATTEMPT=2 bash "$script" owner/hl 14
+    BEHIND=1 CLOSED_BY=$closer GITHUB_RUN_ATTEMPT=2 bash "$script" owner/hl 14
     [[ "$(jq -r .state "$test_dir/14.json")" == "$([[ "$closer" == Bot ]] && echo open || echo closed)" ]]
 done
 unset BEHIND

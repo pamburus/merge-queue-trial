@@ -381,18 +381,6 @@ class Run:
     """Whether its last attempt has succeeded."""
     created: datetime = NEVER
 
-    def next_attempt(self, *, missing: bool, gate: bool) -> str:
-        """Return how to start another attempt, or an empty string when there is no use in one.
-
-        GitHub refuses one while the last attempt runs, and one of the failed jobs when there are none. The gate may
-        have to run again although it has passed.
-        """
-        if not self.ended or not (missing or gate):
-            return ""
-        if self.attempt == 1 or (self.good and gate):
-            return "rerun"
-        return "" if self.good else "rerun-failed-jobs"
-
 
 @dataclass(frozen=True)
 class PullRequest:
@@ -784,7 +772,7 @@ def next_step(pr: PullRequest, repository: Repository, required: frozenset[Key],
     return (
         branch
         or approval_step(pr, now)
-        or target_step(pr)
+        or target_step(pr, now)
         or failure_step(pr, required - {REVIEW}, now)
         or checks_step(pr, required - {REVIEW}, now)
         or review_step(pr, now)
@@ -807,8 +795,18 @@ def approval_step(pr: PullRequest, now: datetime) -> Step | None:
     check = pr.checks.get(APPROVED)
     if check and check.conclusion == "CANCELLED" and now - check.ended > CANCELLED_LIMIT:
         return cancelled_step(pr, [APPROVED])
-    started = check is not None and check.conclusion not in UNFINISHED
-    return None if started else Step(Kind.PARK, "its workflows still run, or have not started")
+    return None if check and check.conclusion not in UNFINISHED else unstarted_step(pr, now)
+
+
+def unstarted_step(pr: PullRequest, now: datetime) -> Step:
+    """Return the step for a fork whose commit is confirmed, while the check that each push starts has no result."""
+    if APPROVED not in pr.checks and not pr.step:
+        # Nothing waits for an approval, but its status starts the clock.
+        return Step(Kind.APPROVE, "a maintainer has confirmed this commit")
+    if APPROVED not in pr.checks and pr.waited(now, STEP_LIMIT):
+        # Such as when GitHub has given up the runs that waited, after 30 days.
+        return Step(Kind.LEAVE, "its workflows have not started", actions=(NEW_RUN_ADVICE,))
+    return Step(Kind.PARK, "its workflows still run, or have not started")
 
 
 def unconfirmed(pr: PullRequest) -> tuple[str, ...]:
@@ -823,10 +821,15 @@ def unconfirmed(pr: PullRequest) -> tuple[str, ...]:
     return tuple(step for step, needed in steps.items() if needed)
 
 
-def target_step(pr: PullRequest) -> Step | None:
+def target_step(pr: PullRequest, now: datetime) -> Step | None:
     """Return the step for a pull request whose checks have run for another target, or None when they have not."""
     if not pr.moved:
         return None
+    # GitHub can take a moment to list a new run, so its status starts the clock.
+    if pr.step != CHECKING:
+        return Step(Kind.START_CHECKS, "its run for this target is not there yet")
+    if not pr.waited(now, START_LIMIT):
+        return Step(Kind.PARK, "its run for this target is not there yet")
     return Step(Kind.LEAVE, "its checks have run for another target", actions=(NEW_RUN_ADVICE,))
 
 
@@ -903,9 +906,8 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
     # When all have passed before auto-merge was enabled, none is left whose end starts the next run.
     if not (waiting := unfinished(pr, required)):
         return None
-    left_out = pr.run is not None and pr.run.attempt == 1 and any(key not in pr.checks for key in waiting)
-    if not pr.step or pr.status is None or left_out:
-        return start_step(pr, now, left_out=left_out)
+    if not pr.step or pr.status is None:
+        return start_step(pr, required, now)
     # Later, the checks have passed on this head once. One that runs again, as some do for every label, does not stop
     # the review, and has to pass only before the merge. It has a time limit of its own.
     checking = pr.step == CHECKING
@@ -918,20 +920,33 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
             links(pr, waiting),
             ("Find out why they hang, then rerun them.",),
         )
+    # The first attempt can still have run when the queue looked before, so that it could not start the next one.
+    if pr.run and pr.run.attempt == 1 and needs_attempt(pr, required):
+        return start_step(pr, required, now)
     if not checking:
         return None
     known = [pr.checks[key] for key in required & pr.checks.keys()]
-    if pr.waited(now, START_LIMIT) and not any_started(known, pr.status.since):
-        return Step(Kind.PARK, f"these checks do not start, maybe because they need an approval: {names(waiting)}")
-    return Step(Kind.WAIT, f"waiting for {names(waiting)}")
+    idle = pr.waited(now, START_LIMIT) and not any_started(known, pr.status.since)
+    reason = "these checks do not start, maybe because they need an approval:" if idle else "waiting for"
+    return Step(Kind.PARK if idle else Kind.WAIT, f"{reason} {names(waiting)}")
 
 
-def start_step(pr: PullRequest, now: datetime, *, left_out: bool) -> Step:
-    """Return the step that starts the checks, if GitHub allows it."""
-    if left_out and pr.run and not pr.run.ended:
-        # The end starts the next run of the queue.
-        return Step(Kind.WAIT, "its first attempt still runs")
-    if pr.run and pr.run.ended and now - pr.run.created > RUN_LIMIT:
+def needs_attempt(pr: PullRequest, required: frozenset[Key]) -> bool:
+    """Tell whether another attempt of the run of the expensive checks can bring what is missing.
+
+    GitHub refuses one while the last attempt runs. What other apps report comes by itself, and a cancelled check of a
+    run that has succeeded is from elsewhere, apart from the gate, whose result a label can take back.
+    """
+    if pr.run is None or not pr.run.ended:
+        return False
+    missing = any(key not in pr.checks for key in required if key[1] == GATE[1])
+    cancelled = {key for key in required & pr.checks.keys() if pr.checks[key].conclusion == "CANCELLED"}
+    return missing or GATE in cancelled or (bool(cancelled) and not pr.run.good)
+
+
+def start_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Step:
+    """Return the step that starts the checks, if GitHub still allows it."""
+    if pr.run and now - pr.run.created > RUN_LIMIT and needs_attempt(pr, required):
         return Step(Kind.LEAVE, "its last run is too old to start the checks", actions=(NEW_RUN_ADVICE,))
     return Step(Kind.START_CHECKS, "it is up to date")
 
@@ -981,7 +996,7 @@ def accept_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
     """Return the step for a pull request that has been through everything, apart from checks that run again."""
     waiting = unfinished(pr, required)
     if any(key not in pr.checks for key in waiting):
-        return Step(Kind.START_CHECKS, f"these checks are missing: {names(waiting)}")
+        return start_step(pr, required, now)
     if waiting:
         return Step(Kind.WAIT, f"waiting for {names(waiting)}, which run again")
     if pr.step != ACCEPTED or pr.status is None:
@@ -1600,7 +1615,6 @@ class GitHub:
 
     def start_checks(self, pr: PullRequest) -> None:
         """Start the checks, unless all have a result or run already."""
-        required = self.required(pr.target) - {REVIEW}
         if not self.unchanged(pr):
             return
         # Another attempt needs no approval, so the queue must never start one for a commit that nobody has approved.
@@ -1609,13 +1623,13 @@ class GitHub:
         if any(run["conclusion"] == HELD for run in runs.values()):
             print(f"#{pr.number}: a maintainer has to approve its workflows first")
             return
-        cancelled = {key for key in required & pr.checks.keys() if pr.checks[key].conclusion == "CANCELLED"}
+        # The status comes first, because the time limits count from it, also when GitHub refuses the attempt. While it
+        # stays the same, it is not set again, so that they end.
+        if pr.step != CHECKING:
+            self.set_status(pr, "pending", CHECKING)
         run = full_run(runs)
-        missing = bool(cancelled) or not required <= pr.checks.keys()
-        if run and (again := run.next_attempt(missing=missing, gate=GATE in cancelled)):
-            self.write(f"actions/runs/{run.number}/{again}", "--method", "POST", env=lander())
-        # The status comes last, so that a run that is interrupted before it starts the checks again.
-        self.set_status(pr, "pending", CHECKING)
+        if run and needs_attempt(replace(pr, run=run), self.required(pr.target) - {REVIEW}):
+            self.write(f"actions/runs/{run.number}/rerun", "--method", "POST", env=lander())
 
     def approve(self, pr: PullRequest) -> None:
         """Approve the workflows that wait for the head of a fork, and for no other commit."""
