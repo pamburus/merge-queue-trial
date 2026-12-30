@@ -192,7 +192,7 @@ FORK_ADVICE = "Bring the branch up to date, with a new version if the change nee
 NEW_RUN_ADVICE = "Push a new commit, or close the pull request and open it again."
 WAITING_MARK = "<!-- merge-queue: waits for a maintainer -->"
 BACK = "Enable auto-merge again, which puts this pull request back into the queue."
-FOREIGN_WORKFLOWS_ADVICE = "Review the changes, and bring them over into a branch of this repository."
+FOREIGN_ADVICE = "Review the changes, and bring them over into a branch of this repository."
 UPDATED_NOTE = "Other checks are still running. This list is updated when they finish."
 UPDATE_ADVICE = "Merge the target branch into the branch of this pull request, solve the problem there, and push."
 
@@ -405,6 +405,8 @@ class PullRequest:
     repository: str = ""
     """The id of the repository that has the branch."""
     fork: bool = False
+    deleted: bool = False
+    """Whether the repository with the branch is gone, so that nobody can push to it any more."""
     unreviewed: bool = False
     """Whether it needs no review: CodeRabbit does not review those of its author, or a maintainer has decided so."""
     forward: bool = False
@@ -769,9 +771,12 @@ def next_step(pr: PullRequest, repository: Repository, required: frozenset[Key],
     """Decide on the next step for the pull request at the front of the queue."""
     if pr.step == LEFT:
         return Step(Kind.LEAVE, "only the log of an earlier run names the problem, because that run was interrupted")
+    if pr.deleted:
+        # GitHub does not tell which runs are its own, and it could not be updated either.
+        return Step(Kind.LEAVE, "its fork was deleted", actions=(FOREIGN_ADVICE,), final=True)
     if pr.fork and not pr.acceptable:
         reason = "it comes from a fork and changes files under `.github/`, or its changes cannot be determined"
-        return Step(Kind.LEAVE, reason, actions=(FOREIGN_WORKFLOWS_ADVICE,), final=True)
+        return Step(Kind.LEAVE, reason, actions=(FOREIGN_ADVICE,), final=True)
     branch = branch_step(pr, repository)
     # A fork waits for a maintainer, whatever is missing.
     if pr.open_threads and not pr.fork and not (branch and branch.kind is Kind.PARK):
@@ -791,8 +796,8 @@ def approval_step(pr: PullRequest, now: datetime) -> Step | None:
     """Return the step for a head that a maintainer has not approved, or None when nothing is missing."""
     if not pr.fork:
         # Such as those of some bots.
-        approve = Step(Kind.PARK, "its workflows wait", missing=("Approve them, in the box with the checks.",))
-        return approve if pr.held else None
+        advice = "Approve the workflows, in the box with the checks."
+        return Step(Kind.LEAVE, "its workflows wait for an approval", actions=(advice,)) if pr.held else None
     if not pr.asked:
         return Step(Kind.PARK, "the conversations about this commit are missing, which the next run adds")
     if missing := unconfirmed(pr):
@@ -1047,6 +1052,7 @@ def parse(node: dict[str, Any]) -> PullRequest:
         head=node["headRefOid"],
         repository=(node["headRepository"] or {}).get("id", f"deleted, of #{node['number']}"),
         fork=node["isCrossRepository"],
+        deleted=node["headRepository"] is None,
         unreviewed=author.get("__typename") == "Bot" and author["login"] in UNREVIEWED,
         draft=node["isDraft"],
         enabled=datetime.fromisoformat(request["enabledAt"]) if request else None,
@@ -1619,7 +1625,9 @@ class GitHub:
             # The runs are those of the head, which this makes sure of once more.
             if run["conclusion"] == HELD and run["head_sha"] == pr.head:
                 self.write(f"actions/runs/{run['id']}/approve", "--method", "POST", env=lander())
-        self.set_status(pr, "pending", CHECKING)
+        # GitHub holds back runs at any time, such as after a label, and then the pull request keeps its step.
+        if not pr.step:
+            self.set_status(pr, "pending", CHECKING)
 
     def runs(self, pr: PullRequest) -> list[dict[str, Any]]:
         """Return the runs of all pull requests with the head of this one, the latest last."""
@@ -1756,7 +1764,7 @@ class GitHub:
 
     def take(self, pr: PullRequest, step: Step) -> bool:
         """Take a step for a pull request, and return whether it is still in the queue."""
-        if pr.fork or step.missing or (pr.status and pr.status.step == AWAITING):
+        if pr.fork:
             self.remind(pr, step.missing)
         # Those that never take it out.
         actions = {

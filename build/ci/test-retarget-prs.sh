@@ -71,16 +71,11 @@ gh() {
                     {mode: $entry[0], type: $entry[1], sha: $entry[2], path: .[1]})
                 )} | if $duplicate then .tree += [.tree[0]] else . end'
             ;;
+        'api graphql')
+            [[ "$4" == 'search=repo:owner/hl is:pr is:merged author:newcomer' && -z "${FAIL_SEARCH:-}" ]] || return 1
+            jq -n --argjson count "${MERGED:-0}" '{data: {search: {issueCount: $count}}}' | jq -r "$8"
+            ;;
         'api --method')
-            if [[ "$4" == search/issues ]]; then
-                [[ "$6" == 'q=repo:owner/hl is:pr is:merged author:newcomer' ]] || return 1
-                if [[ -n "${FAIL_SEARCH:-}" ]]; then
-                    echo "gh: Validation Failed (HTTP $FAIL_SEARCH)" >&2
-                    return 1
-                fi
-                echo "${MERGED:-0}"
-                return 0
-            fi
             [[ "$3 $4 $6 $8 ${10}" == "GET repos/owner/hl/pulls state=open base=develop head=${DUPLICATE_HEAD:-}" ]] || return 0
             jq -n --argjson number 40 '[{number: $number}]' | jq -r "${12}"
             ;;
@@ -340,10 +335,8 @@ screen 'Issue: #999' > "$test_dir/actual" || status=$?
 
 rm -f "$test_dir/notice"
 status=0
-FAIL_SEARCH=422 screen 'Issue: #21' > "$test_dir/actual"
-[[ ! -s "$test_dir/actual" ]]
 status=0
-FAIL_SEARCH=502 screen 'Issue: #21' > "$test_dir/actual" || status=$?
+FAIL_SEARCH=true screen 'Issue: #21' > "$test_dir/actual" || status=$?
 [[ "$status" == 1 ]]
 MERGED=1 screen 'Issue: none' > "$test_dir/actual"
 [[ "$(cat "$test_dir/actual")" == 'The repository has merged a pull request of this author before.' ]]

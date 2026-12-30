@@ -105,12 +105,11 @@ check_assignment() {
 if [[ ${3:-} == screen ]]; then
     # GitHub takes an author for a new one until a commit is on master, which gets the merged ones with a release.
     author=$(gh api "repos/$repo/pulls/$number" --jq .user.login)
-    # GitHub refuses the search for an author that it hides from others, and then none is known.
-    if ! merged=$(gh api --method GET search/issues -f q="repo:$repo is:pr is:merged author:$author" \
-        --jq .total_count 2>&1); then
-        [[ "$merged" == *'(HTTP 422)'* ]] || { echo "$merged" >&2; exit 1; }
-        merged=0
-    fi
+    # The REST API refuses this search for an author that GitHub hides from others. GraphQL finds none.
+    # shellcheck disable=SC2016
+    merged=$(gh api graphql -f search="repo:$repo is:pr is:merged author:$author" \
+        -f query='query($search: String!) { search(type: ISSUE, query: $search, first: 1) { issueCount } }' \
+        --jq .data.search.issueCount)
     if ((merged > 0)); then
         echo "The repository has merged a pull request of this author before."
         exit 0

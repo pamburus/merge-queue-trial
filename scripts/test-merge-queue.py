@@ -19,7 +19,7 @@ from itertools import count, product
 from pathlib import Path
 from typing import Any, ClassVar, override
 from unittest import TestCase, main
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
 import yaml
@@ -375,9 +375,16 @@ class StepTest(TestCase):
 
     def test_approval_of_other_workflows(self) -> None:
         """GitHub can hold back the workflows of a bot too, and nothing may stand still without a word then."""
-        self.check("PARK", held=True)
+        self.check("LEAVE", held=True)
         step = queue["next_step"](pull_request(held=True), FakeRepository(), REQUIRED, NOW)
-        expect(["Approve" in line for line in step.missing], [True])
+        expect("Approve the workflows" in step.comment(), expected=True)
+
+    def test_deleted_fork(self) -> None:
+        """Nobody can update such a pull request, so it leaves instead of waiting for runs that are never its own."""
+        node = Simulation.node(Simulated(1, Course())) | {"headRepository": None, "isCrossRepository": True}
+        pr = replace(queue["parse"](node), checks=REVIEWED, asked=True, confirmed=True, acceptable=True)
+        step = queue["next_step"](pr, FakeRepository(), REQUIRED, NOW)
+        expect((step.kind.name, step.final), ("LEAVE", True))
 
     def test_first_attempt(self) -> None:
         """The checks start once the first attempt has ended, also when the queue has looked too early before."""
@@ -821,6 +828,43 @@ class ReadTest(TestCase):
                 found, _ = github.checked(pr, NOW)
             expect((found.run and found.run.number, found.moved, found.held), (number, moved, waits))
             expect(list(found.checks), checks)
+
+    def test_steps_from_runs(self) -> None:
+        """The same as the queue sees it, from what GitHub reports to the step that it takes."""
+        pr = pull_request(repository="R1")
+        sibling, good = replace(pr, target="develop"), {"run_attempt": 2, "conclusion": "success"}
+        old = {"created_at": (NOW - timedelta(days=31)).isoformat()}
+        for runs, passed, expected in (
+            # A newer run for another target of the same branch does not take it out.
+            ([run_of(pr, 3), run_of(sibling, 4)], None, "START_CHECKS"),
+            # It was opened again after its checks had passed for another target.
+            ([run_of(sibling, 3, **good), run_of(pr, 4)], 3, "START_CHECKS"),
+            ([run_of(sibling, 3, **good)], 3, "LEAVE"),
+            ([run_of(pr, 3, **good)], 3, "START_REVIEW"),
+            ([run_of(pr, 3, **old)], None, "LEAVE"),
+        ):
+            times = {"started_at": NOW.isoformat(), "completed_at": NOW.isoformat()}
+            url = f"https://github.com/o/r/actions/runs/{passed}/job/1"
+            checks = [
+                {"name": name, "app": {"id": app}, "conclusion": "success", "output": {"title": None}, "html_url": url}
+                | times
+                for name, app in PASSED
+                if passed
+            ]
+
+            def pages(path: str, runs: Any = runs, checks: Any = checks) -> list[Any]:  # noqa: ANN401 - responses
+                if "actions/runs?" in path:
+                    return [{"workflow_runs": runs}]
+                return [{"check_runs": checks} if "check-runs" in path else []]
+
+            github = GitHub("o/r", PAIRS)
+            with (
+                self.subTest(runs=runs),
+                patch.object(github, "pages", side_effect=pages),
+                patch.object(github, "query", return_value=[{"pullRequest": conversation()}]),
+            ):
+                step = queue["next_step"](github.details(pr, NOW), FakeRepository(), REQUIRED, NOW)
+                expect(step.kind.name, expected)
 
     def test_every_page_counts(self) -> None:
         """A failed check, a status that stands for a check and an open thread are found on any page."""
@@ -1303,6 +1347,10 @@ class WriteTest(TestCase):
             with self.subTest(run=run):
                 expect(self.calls("APPROVE", run=run, fork=True), expected)
         expect(self.calls("APPROVE", run=held, fork=True, now={"headRefOid": "newer"}), [])
+        # A label or a new description can start a run that waits at any time, which must not begin the steps again.
+        for step in ("CHECKING", "REVIEWING", "ACCEPTED"):
+            with self.subTest(step=step):
+                expect(self.calls("APPROVE", run=held, fork=True, status=status(step)), [approved])
 
     def test_reminder(self) -> None:
         """One comment says what a maintainer has to do. It is changed in place, and goes when nothing is left."""
@@ -2195,6 +2243,23 @@ class UpdateTest(TestCase):
             found = github.details(pr, NOW)
             calls.append(f"asked={found.asked} open={found.open_threads or (found.asked and not found.confirmed)}")
         return calls
+
+    def test_reminder_outside_the_queue(self) -> None:
+        """Nothing goes on by itself without auto-merge, so the comment that says so does not stay."""
+        pr = self.fork("src/a.rs")
+        comment = {"id": 5, "body": queue["WAITING_MARK"], "user": {"login": "test-mns[bot]"}}
+        page = conversation(threads=(thread("T1", warning(pr.head), by="owner"),))
+        for enabled, expected in ((None, ["issues/comments/5"]), (ENABLED, [])):
+            github, calls = GitHub("o/r", PAIRS), Mock()
+            with (
+                self.subTest(enabled=enabled),
+                patch.object(github, "query", return_value=[{"pullRequest": page}]),
+                patch.object(github, "pages", return_value=[[comment]]),
+                patch.object(github, "settled", return_value=True),
+                patch.object(github, "write", calls),
+            ):
+                github.ask_about(replace(pr, enabled=enabled))
+                expect([call.args[0] for call in calls.call_args_list], expected)
 
     def test_conversations_about_a_fork(self) -> None:
         """Each commit gets a conversation, and each sensitive file another one. They replace those of an old commit."""
