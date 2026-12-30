@@ -39,8 +39,9 @@ NEVER_ENDS = 10**5
 NOW = datetime(2026, 12, 27, 12, tzinfo=UTC)
 LONG_AGO = queue["LONG_AGO"]
 # Both are from GitHub Actions, as the gate is.
-ACTIONS = queue["ACTIONS"]
+ACTIONS = queue["GATE"][1]
 POLICY = ".github/workflows/ci-pr-policy.yml"
+TITLES = {queue["FULL"]: "Checks for #{} into {}", POLICY: "Policy for #{} into {}"}
 LINT, BUILD = ("Lint", ACTIONS), ("Build", ACTIONS)
 REQUIRED = frozenset({LINT, BUILD, REVIEW_CHECK})
 PASSED = {LINT: Check("SUCCESS"), BUILD: Check("SUCCESS")}
@@ -87,7 +88,7 @@ def run_of(pr: Any, number: int, **changes: Any) -> dict[str, Any]:  # noqa: ANN
         "head_sha": pr.head,
         "status": "completed",
         "conclusion": "skipped",
-        "display_title": queue["TITLES"].get(path, "a change").format(pr.number, pr.target),
+        "display_title": TITLES.get(path, "a change").format(pr.number, pr.target),
         "created_at": (NOW - timedelta(minutes=5)).isoformat(),
     }
     return run | changes
@@ -856,7 +857,11 @@ class ReadTest(TestCase):
             ([run_of(before, 3, **policy)], None, True, False, False),
             ([run_of(pr, 3, **policy, display_title="a change")], None, True, False, False),
             ([run_of(sibling, 3, **policy), run_of(pr, 4, **policy)], None, False, False, False),
-            # Others belong to the commit, unless GitHub tells which pull request they are for.
+            # So do those of any other workflow, as soon as its title tells.
+            ([run_of(pr, 3, **other, display_title="Basics for #1 into stable")], None, False, False, True),
+            ([run_of(sibling, 3, **other, display_title="Basics for #2 into develop")], None, False, False, False),
+            ([run_of(before, 3, **other, display_title="Basics for #1 into develop")], None, False, False, False),
+            # Without it, or the word of GitHub, only the branch and the commit are known.
             ([run_of(sibling, 3, **other)], None, False, False, True),
             ([run_of(sibling, 3, **other, pull_requests=[{"number": 2}])], None, False, False, False),
             ([run_of(pr, 3, **other, pull_requests=[{"number": 1}, {"number": 2}])], None, False, False, True),
@@ -1459,6 +1464,18 @@ class WriteTest(TestCase):
         ):
             github.approve(pr)
         expect([call.args[0] for call in write.call_args_list], [f"actions/runs/{number}/approve" for number in (3, 6)])
+
+    def test_approval_of_each_run(self) -> None:
+        """Once the title of an approved run tells that it is for a sibling, the one before gets its turn."""
+        pr, held = pull_request(fork=True), {"conclusion": queue["HELD"], "display_title": "a change"}
+        path = ".github/workflows/ci-basic.yml"
+        mine, other = run_of(pr, 3, path=path, **held), replace(pr, number=2, target="develop")
+        for newer, expected in (
+            (run_of(other, 4, path=path, **held), 4),
+            (run_of(other, 4, path=path, conclusion="success", display_title="Basics for #2 into develop"), 3),
+        ):
+            found = queue["own_runs"]([mine, newer], pr)[path]
+            expect((found["id"], found["conclusion"]), (expected, queue["HELD"]))
 
     def test_reminder(self) -> None:
         """One comment says what a maintainer has to do. It is changed in place, and goes when nothing is left."""

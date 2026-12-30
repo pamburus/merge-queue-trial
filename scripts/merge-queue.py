@@ -103,12 +103,14 @@ type Key = tuple[str, int]
 STATUS = "PR / Queue"
 # The workflow whose run for a pull request starts the expensive checks in its second attempt.
 FULL = ".github/workflows/ci-full.yml"
-# The titles of the runs whose results depend on the target, with the number of the pull request and the target.
+# The titles that the runs of these workflows must have, with the number of the pull request and the target. A run of
+# any other workflow can have one of this form, and then it must be right too.
 TITLES = {
     FULL: "Checks for #{} into {}",
     ".github/workflows/ci-pr-policy.yml": "Policy for #{} into {}",
 }
 ACTIONS = 15368
+NAMED = re.compile(r".+ for #([0-9]+) into (\S+)")
 RUN_URL = re.compile(r"/actions/runs/([0-9]+)/")
 # A result of the gate counts only for the acceptance that it was made with.
 GATE: Key = ("Performance / Gate", ACTIONS)
@@ -600,15 +602,19 @@ def is_from(run: dict[str, Any], pr: PullRequest) -> bool:
 def belongs(run: dict[str, Any], pr: PullRequest) -> bool:
     """Tell whether a run for the head of a pull request is one of its own.
 
-    Anyone can open another pull request with the same commit, and a branch can have one to each of several targets. A
-    result that depends on the target counts only when the title of its run names the pull request and the target. While
-    a run waits for an approval, GitHub does not tell its title yet, and for a fork never its pull request.
+    Anyone can open another pull request with the same commit, and a branch can have one to each of several targets. The
+    checks run on the merge with the target, so the title of a run tells which of them it is for. While a run waits for
+    an approval, GitHub does not tell its title yet, and for a fork never its pull request.
     """
     numbers = {found["number"] for found in run.get("pull_requests") or ()}
     if not is_from(run, pr) or (numbers and pr.number not in numbers):
         return False
-    title = TITLES.get(workflow(run))
-    return title is None or run["conclusion"] == HELD or run["display_title"] == title.format(pr.number, pr.target)
+    if run["conclusion"] == HELD:
+        return True
+    if title := TITLES.get(workflow(run)):
+        return bool(run["display_title"] == title.format(pr.number, pr.target))
+    named = NAMED.fullmatch(run["display_title"])
+    return named is None or named.groups() == (str(pr.number), pr.target)
 
 
 def own_runs(runs: Iterable[dict[str, Any]], pr: PullRequest) -> dict[str, dict[str, Any]]:
