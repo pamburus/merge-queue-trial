@@ -1,30 +1,14 @@
-# For most projects, this workflow file will not need changing; you simply need
-# to commit it to your repository.
-#
-# You may wish to alter this file to override the set of languages analyzed,
-# or to provide custom queries or build logic.
-#
-# ******** NOTE ********
-# We have attempted to detect the languages in your repository. Please check
-# the `language` matrix defined below to confirm you have the correct set of
-# supported CodeQL languages.
-#
 name: Code scanning
 
 on:
-  push:
-    branches: ["master", "develop", "stable", "release/*", "queue/**"]
-  # Pull requests to master are retargeted to develop. Checking them from the start gives them the checks that
-  # develop requires, because a base change alone does not trigger new runs.
-  pull_request:
-    branches: [master]
+  workflow_call:
   schedule:
     - cron: "32 4 * * 4"
 
 jobs:
   analyze:
     if: ${{ !cancelled() }}
-    name: CodeQL / ${{ matrix.name }}
+    name: ${{ matrix.name }}
     # Runner size impacts CodeQL analysis time. To learn more, please see:
     #   - https://gh.io/recommended-hardware-resources-for-running-codeql
     #   - https://gh.io/supported-runners-and-hardware-resources
@@ -79,7 +63,7 @@ jobs:
 
       - name: Detect changed inputs
         id: inputs
-        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/queue/')
+        if: github.event_name == 'pull_request'
         continue-on-error: true
         timeout-minutes: 5
         uses: ./.github/actions/ci-inputs

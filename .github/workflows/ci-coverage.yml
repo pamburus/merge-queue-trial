@@ -1,10 +1,7 @@
-name: CI
+name: Coverage
 
 on:
-  push:
-    branches: [master, develop, stable, release/*, "queue/**"]
-  pull_request:
-    branches: [master]
+  workflow_call:
 
 permissions:
   contents: read
@@ -12,7 +9,7 @@ permissions:
 jobs:
   coverage-platform:
     if: ${{ !cancelled() }}
-    name: Coverage / ${{ matrix.platform }}
+    name: ${{ matrix.platform }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
@@ -28,7 +25,7 @@ jobs:
 
   coverage:
     if: ${{ !cancelled() }}
-    name: Coverage
+    name: Summary
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     needs: coverage-platform
@@ -42,10 +39,8 @@ jobs:
           persist-credentials: false
       - run: trial/check.sh "Coverage"
       - run: trial/coverage.py
-      - run: '[[ "$GITHUB_REF" != refs/heads/queue/* ]] || echo "QUEUE_PR=${GITHUB_REF##*/}" >> "$GITHUB_ENV"'
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
-          use_oidc: true
-          override_pr: ${{ env.QUEUE_PR }}
+          use_oidc: ${{ github.event.pull_request.head.repo.fork != true }}
           files: target/lcov.info
           fail_ci_if_error: true

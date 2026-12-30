@@ -84,6 +84,8 @@ jobs:
         with:
           client-id: ${{ secrets.AUTOMERGE_APP_CLIENT_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+          # GitHub reports the end of a run that the token of the workflow has started to no other workflow.
+          permission-actions: write
           permission-contents: write
           permission-pull-requests: write
 
