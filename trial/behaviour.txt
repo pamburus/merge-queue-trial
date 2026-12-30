@@ -1,1 +1,2 @@
 # Lines such as "Test / Nix=fail", see trial/check.sh
+Performance / Gate=fail
