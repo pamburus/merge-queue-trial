@@ -9,7 +9,8 @@ name: PR / Routing
 
 "on":
   pull_request_target:
-    types: [opened]
+    # A maintainer opens the pull request of a newcomer again once an issue is assigned.
+    types: [opened, reopened]
 
 permissions:
   contents: read
@@ -20,7 +21,7 @@ jobs:
     name: Check issue assignment
     # The event does not always tell that the author is new here, so the script asks GitHub.
     if: >-
-      github.event.pull_request.user.type == 'User' &&
+      github.event.action == 'opened' && github.event.pull_request.user.type == 'User' &&
       !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR","CONTRIBUTOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-26.04
     permissions:
