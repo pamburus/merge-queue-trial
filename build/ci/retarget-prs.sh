@@ -13,7 +13,7 @@ fi
 submission() {
     gh api "repos/$repo/pulls/$number" --jq '
         select(.state == "open" and .user.type == "User" and
-            (.author_association == "FIRST_TIMER" or .author_association == "FIRST_TIME_CONTRIBUTOR"))
+            (.author_association | IN("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "NONE")))
         | {author: .user.id, updated_at, body: (.body // "")}'
 }
 
@@ -116,9 +116,9 @@ fi
 # A maintainer may already have moved or closed the PR since the opening event.
 current=$(gh api "repos/$repo/pulls/$number" --jq '
     select(.state == "open" and .base.ref == "master")
-    | [.head.ref, .head.repo.full_name == .base.repo.full_name] | @tsv')
+    | [.head.ref, .head.repo.full_name == .base.repo.full_name, .head.label, .head.sha] | @tsv')
 [[ -n "$current" ]] || exit 0
-IFS=$'\t' read -r head_ref same_repo <<< "$current"
+IFS=$'\t' read -r head_ref same_repo head_label head_sha <<< "$current"
 
 # Reserved branches, and those of Renovate for master, request the master path. Its required check decides eligibility.
 if [[ "$same_repo" == true && ( "$head_ref" == automation/master/* || "$head_ref" == renovate/master-* ) ]]; then
@@ -131,7 +131,30 @@ if [[ "$same_repo" == true && ( "$head_ref" == develop || "$head_ref" == stable 
     gh api --silent --method POST "repos/$repo/issues/$number/comments" \
         -f body="The \`master\` branch receives product changes through releases. Changes from \`$head_ref\` reach it with the next release, so this pull request is closed."
 else
+    # GitHub accepts only one open pull request from a branch to a target.
+    other=$(gh api --method GET "repos/$repo/pulls" -f state=open -f base=develop -f head="$head_label" \
+        --jq '.[0].number // empty')
+    if [[ -n "$other" ]]; then
+        gh api --silent --method POST "repos/$repo/issues/$number/comments" \
+            -f body="Pull request #$other already brings the changes of this branch to \`develop\`, so this one is closed. New commits on the branch appear there."
+        gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=closed
+        exit 0
+    fi
     gh api --silent --method PATCH "repos/$repo/pulls/$number" -f base=develop
     gh api --silent --method POST "repos/$repo/issues/$number/comments" \
         -f body="The base branch has been changed to \`develop\`. The \`master\` branch receives product changes through releases and reserves direct pull requests for default-branch automation."
+    # The checks that have started are for master. A branch that is behind gets new ones with its next update. For any
+    # other one, only opening the pull request again starts them.
+    behind=$(gh api "repos/$repo/compare/develop...$head_sha?per_page=1" --jq .behind_by)
+    if [[ "$behind" == 0 ]]; then
+        gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=closed
+        for pause in 2 5 10 0; do
+            if gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=open; then
+                exit 0
+            fi
+            sleep "$pause"
+        done
+        echo "The pull request is closed and has to be opened again by hand." >&2
+        exit 1
+    fi
 fi

@@ -64,12 +64,23 @@ gh() {
                     {mode: $entry[0], type: $entry[1], sha: $entry[2], path: .[1]})
                 )} | if $duplicate then .tree += [.tree[0]] else . end'
             ;;
+        'api --method')
+            [[ "$3 $4 $6 $8 ${10}" == "GET repos/owner/hl/pulls state=open base=develop head=${DUPLICATE_HEAD:-}" ]] || return 0
+            jq -n --argjson number 40 '[{number: $number}]' | jq -r "${12}"
+            ;;
+        'api repos/owner/hl/compare/develop...'*)
+            jq -n --argjson behind "${BEHIND:-2}" '{behind_by: $behind}' | jq -r "$4"
+            ;;
         'api --silent')
             [[ "$3" == --method && "$6" == -f ]] || return 1
             case "$4 $5 $7" in
                 'PATCH repos/owner/hl/pulls/'*' state=closed')
                     printf 'close %s\n' "${5##*/}"
                     [[ "${5##*/}" != "${FAIL_CLOSE:-}" ]]
+                    ;;
+                'PATCH repos/owner/hl/pulls/'*' state=open')
+                    printf 'open %s\n' "${5##*/}"
+                    [[ "$(grep -c open "$test_dir/actual")" -gt "${FAIL_OPEN:-0}" ]]
                     ;;
                 'PATCH repos/owner/hl/pulls/'*' base=develop')
                     printf 'edit %s\n' "${5##*/}"
@@ -101,7 +112,7 @@ write_pull_request() {
     jq -n --argjson number "$number" --arg head "$head" --arg head_repo "$head_repo" \
         --arg base "$base" --arg state "$state" '
         {number: $number, state: $state,
-         head: {ref: $head, repo: {full_name: $head_repo}},
+         head: {ref: $head, repo: {full_name: $head_repo}, label: (($head_repo | split("/")[0]) + ":" + $head), sha: "abc"},
          base: {ref: $base, repo: {full_name: "owner/hl"}}}' > "$test_dir/$number.json"
 }
 
@@ -147,6 +158,31 @@ FAIL_EDIT=4 bash "$script" owner/hl 4 > "$test_dir/actual" || status=$?
 [[ "$status" == 1 ]]
 diff -u - "$test_dir/actual" <<'EOF'
 edit 4
+EOF
+
+# A branch that is up to date gets no other new checks for its target.
+# shellcheck disable=SC2329
+sleep() { :; }
+export -f sleep
+BEHIND=0 FAIL_OPEN=2 bash "$script" owner/hl 4 > "$test_dir/actual"
+diff -u - "$test_dir/actual" <<'EOF'
+edit 4
+comment 4
+close 4
+open 4
+open 4
+open 4
+EOF
+status=0
+BEHIND=0 FAIL_OPEN=9 bash "$script" owner/hl 4 > "$test_dir/actual" || status=$?
+[[ "$status" == 1 && "$(grep -c open "$test_dir/actual")" == 4 ]]
+unset -f sleep
+
+# The same branch is open for develop already.
+DUPLICATE_HEAD=fork:stable bash "$script" owner/hl 4 > "$test_dir/actual"
+diff -u - "$test_dir/actual" <<'EOF'
+comment 4
+close 4
 EOF
 
 status=0
@@ -219,6 +255,7 @@ jq '.pull_request = {}' "$test_dir/issue-21.json" > "$test_dir/issue-24.json"
     screen $'Summary\r\nCloses: #21\r\n'
     screen 'Issue: #21' FIRST_TIMER
     screen 'Issue: none' CONTRIBUTOR
+    screen 'Issue: #21' NONE
     jq '.state = "closed" | .author_association = "FIRST_TIMER"' "$test_dir/13.json" > "$test_dir/withdrawn"
     mv "$test_dir/withdrawn" "$test_dir/13.json"
     bash "$script" owner/hl 13 screen
@@ -239,7 +276,7 @@ screen 'Issue: #999' > "$test_dir/actual" || status=$?
 
 rm -f "$test_dir/notice"
 status=0
-FAIL_CLOSE=13 screen 'Issue: none' FIRST_TIMER > "$test_dir/actual" || status=$?
+FAIL_CLOSE=13 screen 'Issue: none' NONE > "$test_dir/actual" || status=$?
 [[ "$status" == 1 ]]
 screen 'Issue: none' FIRST_TIMER >> "$test_dir/actual"
 diff -u - "$test_dir/actual" <<'EOF'

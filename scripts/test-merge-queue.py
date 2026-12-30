@@ -19,7 +19,7 @@ from itertools import count, product
 from pathlib import Path
 from typing import Any, ClassVar, override
 from unittest import TestCase, main
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from urllib.parse import unquote
 
 import yaml
@@ -139,8 +139,8 @@ def next_steps(
         patch.object(github, "outdated", return_value=None),
         patch.object(github, "query", return_value=[page]),
         patch.object(github, "pages", side_effect=pages),
-        patch.object(github, "clean"),
-        patch.object(github, "changes", return_value={}),
+        patch.object(github, "changes", return_value=raw_changes("src/a.rs")),
+        patch.object(github, "ask_about"),
         patch.object(github, "may_write", side_effect=lambda login: login == "owner"),
         patch.object(github, "take", side_effect=take),
         patch("builtins.print"),
@@ -230,10 +230,6 @@ class FakeRepository:
             raise queue["QueueError"]
         self.tidied.append(f"refresh {pr.number}")
 
-    def clean(self, prs: list[Any]) -> None:
-        """Record the cleaning."""
-        self.tidied.append(f"clean {len(prs)}")
-
 
 class StepTest(TestCase):
     """Check the next step for the pull request at the front."""
@@ -255,6 +251,14 @@ class StepTest(TestCase):
         self.check("WAIT", **requested(checks=PASSED | {REVIEW_CHECK: Check("")}))
         self.check("ACCEPT", status=status("REVIEWING"), checks=REVIEWED)
         self.check("WAIT", status=ACCEPTED, checks=REVIEWED)
+
+    def test_checks_that_have_passed_before(self) -> None:
+        """When all checks have passed before auto-merge is enabled, the first run already goes on."""
+        self.check("START_REVIEW", checks=PASSED)
+        self.check("ACCEPT", checks=REVIEWED)
+        self.check("ACCEPT", checks=PASSED, unreviewed=True)
+        self.check("START_CHECKS", checks={LINT: Check("SUCCESS")})
+        self.check("START_CHECKS", checks=PASSED | {BUILD: Check("")})
 
     def test_falling_behind(self) -> None:
         """A pull request that falls behind is updated even when it has been through everything."""
@@ -363,22 +367,81 @@ class StepTest(TestCase):
                 expect("perf-regression-accepted" in step.comment(), conclusion == "FAILURE")
 
     def test_fork(self) -> None:
-        """The checks of a fork wait for the approval of its workflows, and it leaves without one of its last commit."""
+        """A fork waits until a maintainer has approved the workflows of its last commit and confirmed the commit."""
         policy = queue["APPROVED"]
-        ready: dict[str, Any] = {"fork": True, "checks": {policy: Check("SUCCESS")}, "asked": True}
-        for checks in ({}, {policy: Check("")}):
-            with self.subTest(checks=checks):
-                self.check("PARK", fork=True, checks=checks, approved=True)
-        self.check("LEAVE", **ready)
-        self.check("PARK", **ready | {"asked": False}, approved=True)
-        self.check("START_CHECKS", **ready, approved=True)
-        # Also when somebody takes the approval back later.
-        self.check("LEAVE", **ready | {"checks": REVIEWED | ready["checks"]}, status=ACCEPTED)
+        ready: dict[str, Any] = {"fork": True, "checks": {policy: Check("SUCCESS")}, "asked": True, "acceptable": True}
+        self.check("START_CHECKS", **ready)
+        for changes in (
+            {"checks": {}},
+            {"checks": {policy: Check("")}},
+            {"asked": False},
+            {"open_threads": True},
+            {"objected": True},
+            # Also when the checks have passed, whatever the queue has done before.
+            {"checks": REVIEWED},
+            {"checks": REVIEWED | ready["checks"], "status": ACCEPTED, "open_threads": True},
+        ):
+            with self.subTest(changes=changes):
+                self.check("PARK", **ready | changes)
+        # Without a maintainer who has to do something, nothing is missing.
         self.check("START_CHECKS", checks={})
+        self.check("START_CHECKS", **ready, status=status("AWAITING"))
         # Nothing starts a cancelled check again.
         for minutes, step in ((5, "PARK"), (20, "LEAVE")):
             cancelled = Check("CANCELLED", ended=NOW - timedelta(minutes=minutes))
-            self.check(step, fork=True, checks={policy: cancelled}, approved=True)
+            self.check(step, **ready | {"checks": {policy: cancelled}})
+
+    def test_what_a_maintainer_has_to_do(self) -> None:
+        """One list names everything that is missing, and nothing that is done."""
+        done: dict[str, Any] = {"fork": True, "checks": {queue["APPROVED"]: Check("SUCCESS")}}
+        done |= {"asked": True, "acceptable": True}
+        for changes, words in (
+            ({"checks": {}}, ["Approve the workflows"]),
+            ({"open_threads": True}, ["resolve the conversations"]),
+            ({"objected": True}, ["requests changes"]),
+            ({"checks": {}, "open_threads": True}, ["Approve the workflows", "resolve the conversations"]),
+        ):
+            with self.subTest(changes=changes):
+                step = queue["next_step"](pull_request(**done | changes), FakeRepository(), REQUIRED, NOW)
+                expect([word in line for word, line in zip(words, step.missing, strict=True)], [True] * len(words))
+
+    def test_fork_that_changes_workflows(self) -> None:
+        """The queue starts nothing for such a fork, whatever has been approved, and does not invite it back."""
+        ready: dict[str, Any] = {"fork": True, "asked": True}
+        policy = {queue["APPROVED"]: Check("SUCCESS")}
+        # A missing or cancelled check starts nothing either.
+        for checks in ({}, policy, policy | {BUILD: Check("CANCELLED")}, policy | REVIEWED):
+            for state in (None, status("CHECKING"), status("REVIEWING"), ACCEPTED):
+                with self.subTest(checks=checks, state=state):
+                    self.check("LEAVE", **ready, checks=checks, status=state)
+        self.check("START_CHECKS", **ready, checks=policy, acceptable=True)
+        pr = pull_request(**ready)
+        step = queue["next_step"](pr, FakeRepository(), REQUIRED, NOW)
+        github = GitHub("o/r", PAIRS)
+        with (
+            patch.object(github, "comment") as comment,
+            patch.object(github, "unchanged", return_value=True),
+            patch.object(github, "set_status"),
+            patch.object(github, "take_out", return_value=False),
+        ):
+            expect(github.take(pr, step), expected=False)
+        text = comment.call_args.args[1]
+        expect(("bring them over" in text, queue["BACK"] in text), (True, False))
+
+    def test_changes_of_workflows(self) -> None:
+        """Any file under .github counts, in each spelling that some computers take for the same."""
+        for changed, expected in (
+            (("src/a.rs",), True),
+            (("src/a.github", "docs/.github/a.yml"), True),
+            (("src/a.rs", ".github/workflows/a.yml"), False),
+            ((".github/actions/a/run.sh",), False),
+            ((".GitHub/workflows/a.yml",), False),
+            ((".github",), False),
+            # The changes are not known.
+            ((), False),
+        ):
+            with self.subTest(changed=changed):
+                expect(queue["acceptable"](raw_changes(*changed)), expected)
 
     def test_entering_again(self) -> None:
         """A pull request starts from the first step when auto-merge was enabled after its last one."""
@@ -447,8 +510,12 @@ class StepTest(TestCase):
         """The pull requests of the bots that CodeRabbit ignores need no review, and those of all others do."""
         self.check("ACCEPT", status=status("CHECKING"), checks=PASSED, unreviewed=True)
         config = yaml.safe_load((SCRIPTS.parent / ".coderabbit.yaml").read_text(encoding="utf-8"))
-        ignored = {name.removesuffix("[bot]") for name in config["reviews"]["auto_review"]["ignore_usernames"]}
+        settings = config["reviews"]["auto_review"]
+        ignored = {name.removesuffix("[bot]") for name in settings["ignore_usernames"]}
         expect(queue["UNREVIEWED"], ignored | {"renovate"})
+        # Without automatic reviews, only the label of the queue starts one.
+        if not settings.get("enabled", True):
+            expect(settings["labels"], [queue["REVIEW_LABEL"]])
         node = {
             "number": 1,
             "isDraft": False,
@@ -945,8 +1012,8 @@ class AdvanceTest(TestCase):
         ]
         # The timer brings another try, because maybe no check is left whose end starts a run.
         for broken, expected, fine, waiting in (
-            (0, ["refresh 1", "refresh 4", "clean 4"], True, False),
-            (1, ["refresh 4", "clean 4"], False, True),
+            (0, ["refresh 1", "refresh 4"], True, False),
+            (1, ["refresh 4"], False, True),
         ):
             repository = FakeRepository(left, broken=broken)
             with self.subTest(broken=broken), patch("builtins.print"):
@@ -955,22 +1022,33 @@ class AdvanceTest(TestCase):
                 queue["advance"](repository, ["stable"], dry_run=True, now=NOW)
                 expect(repository.tidied, expected)
 
-    def test_forks_are_looked_at_first(self) -> None:
-        """All forks get their conversations, also outside a queue, and an error with one of them holds up nothing."""
+    def test_forks_are_looked_at_last(self) -> None:
+        """All forks get their conversations, also outside a queue, but many of them do not hold up the queues."""
         prs = [pull_request(1, fork=True, target="master", enabled=None), pull_request(2, fork=True, draft=True)]
-        for broken, expected in ((0, ["ask 1", "ask 2", "clean 3"]), (1, ["ask 2", "clean 3"])):
+        for broken, expected in ((0, ["ask 1", "ask 2"]), (1, ["ask 2"])):
             repository = FakeRepository([*prs, pull_request(3)], broken=broken)
             with self.subTest(broken=broken), patch("builtins.print"):
                 result = queue["advance"](repository, ["stable"], dry_run=False, now=NOW)
             expect((repository.tidied, result.fine), (expected, not broken))
             expect(repository.taken, [(3, "START_CHECKS")])
 
+    def test_queues_come_before_forks(self) -> None:
+        """The queues have taken their steps when the first fork is looked at, because a run has a time limit."""
+        repository = FakeRepository([pull_request(1, fork=True, enabled=None), pull_request(2)])
+        steps: list[list[tuple[int, str]]] = []
+        with (
+            patch("builtins.print"),
+            patch.object(repository, "ask_about", side_effect=lambda _: steps.append([*repository.taken])),
+        ):
+            queue["advance"](repository, ["stable"], dry_run=False, now=NOW)
+        expect(steps, [[(2, "START_CHECKS")]])
+
     def test_one_that_is_back_is_left_alone(self) -> None:
         """The comment about a pull request that somebody has put back is not updated any more."""
         repository = FakeRepository([pull_request(1, status=status("LEFT"), enabled=NOW)])
         with patch("builtins.print"):
             queue["advance"](repository, ["stable"], dry_run=False, now=NOW)
-        expect(repository.tidied, ["clean 1"])
+        expect(repository.tidied, [])
 
     def test_failed_step(self) -> None:
         """A pull request whose step fails does not hold up the others."""
@@ -997,6 +1075,8 @@ class WriteTest(TestCase):
         *,
         now: dict[str, object] | None = None,
         comments: list[dict[str, object]] | None = None,
+        run: dict[str, object] | None = None,
+        missing: tuple[str, ...] = (),
         fail: str = "",
         **changes: Any,  # noqa: ANN401 - as pull_request
     ) -> list[str]:
@@ -1008,6 +1088,12 @@ class WriteTest(TestCase):
                 enabled = {"enabledAt": ENABLED.isoformat()}
                 state = {"headRefOid": "head1", "baseRefName": "stable", "state": "OPEN", "autoMergeRequest": enabled}
                 return json.dumps([{"data": {"repository": {"pullRequest": state | (now or {})}}}])
+            if "--slurp" in args and "actions/runs?" in args[-1]:
+                # Runs of other workflows, and older ones of this workflow, do not count.
+                other = {"path": ".github/workflows/other.yml", "run_number": 9, "id": 1}
+                old = {"path": queue["FULL"], "run_number": 1, "id": 2, "conclusion": "action_required"}
+                found = {"path": f"{queue['FULL']}@refs/pull/1/merge", "run_number": 3, "id": 7}
+                return json.dumps([{"workflow_runs": [other]}, {"workflow_runs": [old, found | run] if run else []}])
             if "--slurp" in args:
                 return json.dumps([comments or []])
             suffix = " as the lander" if env and "lander" in env["GH_TOKEN"] else ""
@@ -1024,43 +1110,86 @@ class WriteTest(TestCase):
             environment,
             patch.dict(GitHub.take.__globals__, {"output": record}),
             patch.object(github, "required", return_value=REQUIRED),
-            patch.object(github, "start_branch", side_effect=lambda pr, again: calls.append(f"push {pr.head} {again}")),
             patch("builtins.print"),
         ):
             try:
-                github.take(pull_request(**changes), queue["Step"](Kind[step], "it is red"))
+                github.take(pull_request(**changes), queue["Step"](Kind[step], "it is red", missing=missing))
             except queue["QueueError"]:
                 expect(bool(fail), expected=True)
         return calls
 
     def test_starting_things_once(self) -> None:
-        """Only missing or cancelled checks need a push, and a label has to go first for another review."""
+        """Only missing or cancelled checks need another attempt, and a label has to go first for another review."""
         pending = "statuses/head1 state=pending context=PR / Queue description=#1 into stable: Waiting for the "
+        first = {"run_attempt": 1, "status": "completed", "conclusion": "skipped", "display_title": "Checks for stable"}
+        later = first | {"run_attempt": 2, "conclusion": "failure"}
         # The status comes last, so that the next run starts the checks when this one could not.
-        started = ["push head1 True", f"{pending}checks"]
-        for checks, expected in (
-            ({}, started),
-            ({LINT: Check("SUCCESS")}, started),
-            # The missing one can still come after the one that runs, but a cancelled one cannot.
-            ({LINT: Check("")}, ["push head1 False", *started[1:]]),
-            ({LINT: Check(""), BUILD: Check("CANCELLED")}, started),
-            (PASSED | {BUILD: Check("CANCELLED")}, started),
-            (PASSED | {BUILD: Check("")}, started[1:]),
-            (PASSED | {BUILD: Check("FAILURE")}, started[1:]),
-            (PASSED, started[1:]),
+        started, again = (
+            [f"--method POST actions/runs/7/{kind} as the lander", f"{pending}checks"]
+            for kind in ("rerun", "rerun-failed-jobs")
+        )
+        for run, checks, expected in (
+            (first, {}, started),
+            (first, {LINT: Check("SUCCESS")}, started),
+            (later, PASSED | {BUILD: Check("CANCELLED")}, again),
+            # What is missing can still come from the attempt that runs, and GitHub refuses another one.
+            (first | {"status": "in_progress", "conclusion": None}, {}, started[1:]),
+            (later | {"status": "queued", "conclusion": None}, {LINT: Check("")}, started[1:]),
+            (later, PASSED | {BUILD: Check("")}, started[1:]),
+            (later, PASSED | {BUILD: Check("FAILURE")}, started[1:]),
+            (later, PASSED, started[1:]),
+            # Such as those of a pull request from before, which run without the queue.
+            (None, {}, started[1:]),
         ):
-            with self.subTest(checks=checks):
-                expect(self.calls("START_CHECKS", checks=checks), expected)
+            with self.subTest(run=run, checks=checks):
+                expect(self.calls("START_CHECKS", run=run, checks=checks), expected)
         expect(self.calls("START_CHECKS", now={"headRefOid": "newer"}), [])
         add = f"issues/1/labels labels[]={REVIEW}"
         expect(self.calls("START_REVIEW"), [f"{pending}review", add])
-        expect(
-            self.calls("START_REVIEW", labels=frozenset({REVIEW})),
-            ["issues/1/labels/queue%3A%20review --method DELETE"],
-        )
+        remove = "issues/1/labels/queue%3A%20review --method DELETE"
+        labels = frozenset({REVIEW})
+        # The status from before auto-merge was enabled again could let the pull request merge without the review.
+        for old in (None, status("ACCEPTED", 2 * 24 * 60), status("LEFT", 2 * 24 * 60)):
+            with self.subTest(old=old):
+                expect(self.calls("START_REVIEW", labels=labels, status=old), [f"{pending}checks", remove])
+        expect(self.calls("START_REVIEW", labels=labels, status=status("CHECKING")), [remove])
         for labels in (frozenset(), frozenset({REVIEW})):
             running = self.calls("START_REVIEW", checks={REVIEW_CHECK: Check("")}, labels=labels)
             expect(running, [f"{pending}review"])
+
+    def test_no_attempt_without_an_approval(self) -> None:
+        """The queue starts no attempt of a run that waits for an approval, whatever else is known about the commit."""
+        held = {"run_attempt": 1, "status": "completed", "conclusion": "action_required", "display_title": "a change"}
+        for checks, fork in product(({}, PASSED, {queue["APPROVED"]: Check("SUCCESS")}), (True, False)):
+            with self.subTest(checks=checks, fork=fork):
+                expect(self.calls("START_CHECKS", run=held, checks=checks, fork=fork), [])
+
+    def test_checks_for_another_target(self) -> None:
+        """Another attempt would repeat the checks for the old target, so the pull request leaves."""
+        run = {"run_attempt": 2, "status": "completed", "conclusion": "success", "display_title": "Checks for master"}
+        for checks in ({}, PASSED):
+            with self.subTest(checks=checks):
+                left, comment, disable = self.calls("START_CHECKS", run=run, checks=checks)
+                expect(("failure" in left, "another target" in comment), (True, True))
+                expect(disable, "pr merge 1 --repo o/r --disable-auto as the lander")
+
+    def test_reminder(self) -> None:
+        """One comment says what a maintainer has to do. It is changed in place, and goes when nothing is left."""
+        awaiting = f"statuses/head1 state=pending context=PR / Queue description=#1 into stable: {queue['AWAITING']}"
+        fork: dict[str, Any] = {"fork": True, "enabled_by": "owner"}
+        comment, state = self.calls("PARK", missing=("Do it.",), **fork)
+        expect(("* Do it." in comment, "@owner" in comment, state), (True, True, awaiting))
+        text = comment.partition("body=")[2]
+        ours: list[dict[str, object]] = [{"id": 5, "body": text, "user": {"login": "test-mns[bot]"}}]
+        same: dict[str, Any] = fork | {"comments": ours, "status": status("AWAITING")}
+        expect(self.calls("PARK", missing=("Do it.",), **same), [])
+        (changed,) = self.calls("PARK", missing=("Do that.",), **same)
+        expect(changed.startswith("issues/comments/5 --method PATCH"), expected=True)
+        # Another reason to wait is not about a maintainer.
+        expect(self.calls("PARK", **fork), [])
+        expect(self.calls("PARK", missing=("Do it.",), now={"headRefOid": "newer"}, **fork), [])
+        calls = self.calls("ACCEPT", **same)
+        expect((calls[0], len(calls)), ("issues/comments/5 --method DELETE", 2))
 
     def test_accepting(self) -> None:
         """The status that lets a pull request merge is set at the end."""
@@ -1360,9 +1489,17 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
             self.after(0.1, partial(self.review, pr))
 
     @override
-    def start_branch(self, pr: Any, *, again: bool) -> None:
-        """Start the checks as a push to the branch of the queue does."""
-        self.after(0.1, partial(self.start_checks_of, self.prs[pr.number]))
+    def full_run(self, pr: Any) -> dict[str, Any]:
+        """Return the run that the push of the head has started."""
+        found = self.prs[pr.number]
+        running = any(run["conclusion"] is None for run in found.runs if run["name"] != REVIEW_CHECK[0])
+        status = "in_progress" if running else "completed"
+        return {"number": pr.number, "conclusion": "skipped", "display_title": "Checks for stable", "status": status}
+
+    @override
+    def start_attempt(self, run: dict[str, Any]) -> None:
+        """Start the checks as another attempt does."""
+        self.after(0.1, partial(self.start_checks_of, self.prs[run["number"]]))
 
     @override
     def pages(self, path: str) -> list[Any]:
@@ -1434,10 +1571,6 @@ class Simulation(GitHub):  # type: ignore[misc, valid-type]
     def outdated(self, pr: Any) -> str | None:
         """Tell whether the target has moved."""
         return None if self.prs[pr.number].base == self.target else "it is behind"
-
-    @override
-    def clean(self, prs: Any) -> None:
-        """There are no branches."""
 
     @override
     def update(self, pr: Any) -> None:
@@ -1664,17 +1797,22 @@ class UpdateTest(TestCase):
         return [call.args[1].reason for call in leave.call_args_list]
 
     def test_version_of_a_change(self) -> None:
-        """A change of the program gets the next version of its target, unless it brings a higher one."""
+        """A change of the program gets the next version of its target, unless it brings an allowed one."""
         for name, target, version, expected in (
             ("src/app.rs", "stable", "", "0.1.0-alpha.5"),
-            ("src/app.rs", "stable", "0.2.0-alpha.1", "0.2.0-alpha.1"),
+            ("src/app.rs", "stable", "0.1.0-alpha.5", "0.1.0-alpha.5"),
+            ("src/app.rs", "stable", "0.1.0-alpha.7", "0.1.0-alpha.5"),
+            ("src/app.rs", "stable", "0.1.0-alpha.3", "0.1.0-alpha.5"),
+            ("src/app.rs", "develop", "0.2.0-alpha.1", "0.2.0-alpha.1"),
+            ("src/app.rs", "develop", "1.0.0-alpha.1", "1.0.0-alpha.1"),
             ("src/testing/assets/index/golden.txt", "stable", "", "0.1.0-alpha.5"),
             ("src/app/tests.rs", "stable", "", "0.1.0-alpha.4"),
             ("docs/x.md", "stable", "", "0.1.0-alpha.4"),
             ("src/app.rs", "master", "", "0.1.0-alpha.4"),
         ):
             with self.subTest(name=name, target=target, version=version):
-                run_git(self.remote, "branch", "--force", "master", self.target)
+                for branch in ("master", "develop"):
+                    run_git(self.remote, "branch", "--force", branch, self.target)
                 run_git(self.remote, "switch", "--quiet", "--force-create", "topic", self.target)
                 head = self.commit(name, f"{name} {target} {version}\n")
                 if version:
@@ -1682,6 +1820,59 @@ class UpdateTest(TestCase):
                 run_git(self.remote, "switch", "--quiet", "stable")
                 expect(self.update("topic", head, target=target), [])
                 expect(self.version("topic"), [expected, "0.1.0", expected])
+
+    def test_versions_that_are_allowed(self) -> None:
+        """A pull request can bring only the next version, and to develop also the first of a larger release."""
+        bad = queue["ContentError"]
+        for own, line, stable, develop in (
+            ("0.36.9-alpha.9", "0.36.9-alpha.8", "0.36.9-alpha.9", "0.36.9-alpha.9"),
+            ("0.36.9-alpha.12", "0.36.9-alpha.8", "0.36.9-alpha.9", "0.36.9-alpha.9"),
+            ("0.36.9-alpha.1", "0.36.8", "0.36.9-alpha.1", "0.36.9-alpha.1"),
+            ("0.36.9-alpha.4", "0.36.8", "0.36.9-alpha.1", "0.36.9-alpha.1"),
+            ("0.37.0-alpha.1", "0.36.8", bad, "0.37.0-alpha.1"),
+            ("0.37.0-alpha.1", "0.36.9-alpha.8", bad, "0.37.0-alpha.1"),
+            ("1.0.0-alpha.1", "0.37.0-alpha.90", bad, "1.0.0-alpha.1"),
+            ("2.0.0-alpha.1", "1.3.0-alpha.4", bad, "2.0.0-alpha.1"),
+            # The release after one that is not out yet, a release, and steps that leave something out.
+            ("0.36.10-alpha.1", "0.36.9-alpha.8", bad, bad),
+            ("0.36.10-alpha.1", "0.36.8", bad, bad),
+            ("0.36.9", "0.36.9-alpha.8", bad, bad),
+            ("0.37.0-alpha.2", "0.36.9-alpha.8", bad, bad),
+            ("0.37.1-alpha.1", "0.36.9-alpha.8", bad, bad),
+            ("0.38.0-alpha.1", "0.36.9-alpha.8", bad, bad),
+            ("99.0.0", "0.36.9-alpha.8", bad, bad),
+        ):
+            for target, expected in (("stable", stable), ("release/0.36", stable), ("develop", develop)):
+                with self.subTest(own=own, line=line, target=target):
+                    try:
+                        found = queue["chosen_version"](own, line, target)
+                    except bad:
+                        found = bad
+                    expect(found, expected)
+
+    def test_version_that_is_not_allowed(self) -> None:
+        """The pull request leaves, and the comment names the versions that it can have, but not its own."""
+        run_git(self.remote, "branch", "--force", "develop", self.target)
+        message = "its version is no next step from that of its target branch, which can be"
+        for target, allowed in (
+            ("stable", "0.1.0-alpha.5"),
+            ("develop", "0.1.0-alpha.5 or 0.2.0-alpha.1 or 1.0.0-alpha.1"),
+        ):
+            with self.subTest(target=target):
+                run_git(self.remote, "switch", "--quiet", "--force-create", "topic", self.target)
+                head = self.bump("99.0.0")
+                run_git(self.remote, "switch", "--quiet", "stable")
+                expect(self.update("topic", head, target=target), [f"{message} {allowed}"])
+
+    def test_reason_for_another_version(self) -> None:
+        """The reason fits a pull request without a new version as well as one with a wrong number."""
+        for version in ("", "0.1.0-alpha.7"):
+            with self.subTest(version=version):
+                run_git(self.remote, "switch", "--quiet", "--force-create", "topic", self.target)
+                head = self.bump(version) if version else self.commit("src/app.rs")
+                run_git(self.remote, "switch", "--quiet", "stable")
+                reason = GitHub("o/r", PAIRS).outdated(pull_request(branch="topic", head=head))
+                expect(reason, "it needs the next version of its target branch")
 
     def test_first_version_after_a_release(self) -> None:
         """After a release, a change gets the first pre-release of the next patch."""
@@ -1722,6 +1913,21 @@ class UpdateTest(TestCase):
         expect(
             self.update("topic", head), ["the queue cannot tell the order of its version or that of its target branch"]
         )
+
+    def test_manifest_that_no_parser_accepts(self) -> None:
+        """A manifest that breaks the parser takes only its pull request out as well."""
+        for line in ("a = " + "1" * 5000, "a = " + "[" * 100000):
+            with self.subTest(line=line[:10]):
+                run_git(self.remote, "switch", "--quiet", "--force-create", "topic", "stable")
+                head = self.bump("0.1.0-alpha.5", line)
+                run_git(self.remote, "switch", "--quiet", "stable")
+                [reason] = self.update("topic", head)
+                expect("Cargo.toml is not valid" in reason, expected=True)
+        run_git(self.remote, "switch", "--quiet", "--force-create", "topic", "stable")
+        head = self.bump("1" * 5000 + ".0.0")
+        run_git(self.remote, "switch", "--quiet", "stable")
+        [reason] = self.update("topic", head)
+        expect("cannot tell the order" in reason, expected=True)
 
     def test_route(self) -> None:
         """The route of the forward merges comes from the pairs and the versions of the lines."""
@@ -1786,58 +1992,6 @@ class UpdateTest(TestCase):
         """Return the branches of the queue in the remote with their commits."""
         lines = run_git(self.remote, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/queue/")
         return dict(line.split(" ") for line in lines.splitlines())
-
-    def test_branch_of_the_queue(self) -> None:
-        """The branch gets exactly the head that was found, and is made again for that head only when told so."""
-        run_git(self.remote, "switch", "--quiet", "fix/1")
-        newer = self.commit("later")
-        github, pr = GitHub("o/r", PAIRS), pull_request(branch="fix/1", head=self.head)
-        github.fetch(pr)
-        github.start_branch(pr, again=False)
-        expect(self.branches(), {"queue/stable/1": self.head})
-        ref = "refs/heads/queue/stable/1"
-        for again, expected in ((False, []), (True, [f":{ref}", f"{self.head}:{ref}"])):
-            git = Mock(wraps=queue["checked_git"])
-            with self.subTest(again=again), patch.dict(GitHub.take.__globals__, {"checked_git": git}):
-                github.start_branch(pr, again=again)
-                expect([call.args[-1] for call in git.call_args_list if call.args[0] == "push"], expected)
-                expect(self.branches(), {"queue/stable/1": self.head})
-        github.fetch(replace(pr, head=newer))
-        github.start_branch(replace(pr, head=newer), again=False)
-        expect(self.branches(), {"queue/stable/1": newer})
-
-    def test_cleaning_leaves_other_branches(self) -> None:
-        """Only names that the queue makes are its branches, so nobody loses one with another name."""
-        names = ("queue/my-feature", "queue/2/3", "queue/stable/fix", "queue/release/0.36/4")
-        for name in names:
-            run_git(self.remote, "branch", "--force", name, self.head)
-        github = GitHub("o/r", PAIRS)
-        with patch.object(github, "check_runs", return_value=[]), patch("builtins.print"):
-            github.clean([])
-        expect(sorted(self.branches()), sorted(names[:-1]))
-
-    def test_cleaning(self) -> None:
-        """A branch of the queue stays while its pull request is open with that head, or while its checks run."""
-        for prs, running, expected in (
-            ([pull_request(head=self.head)], False, True),
-            # Also after it has left, because somebody can start a check again.
-            ([pull_request(head=self.head, enabled=None)], False, True),
-            ([pull_request(head="newer")], False, False),
-            ([pull_request(head=self.head, target="develop")], False, False),
-            ([], False, False),
-            ([], True, True),
-        ):
-            run_git(self.remote, "branch", "--force", "queue/stable/1", self.head)
-            github = GitHub("o/r", PAIRS)
-            with (
-                self.subTest(prs=prs, running=running),
-                patch.object(
-                    github, "check_runs", return_value=[{"status": "in_progress" if running else "completed"}]
-                ),
-                patch("builtins.print"),
-            ):
-                github.clean(prs)
-                expect("queue/stable/1" in self.branches(), expected)
 
     def fork(self, *names: str, **changes: Any) -> Any:  # noqa: ANN401 - the class is from the script
         """Return a pull request of a fork that changes some files."""
@@ -1912,14 +2066,93 @@ class UpdateTest(TestCase):
         done = conversation(threads=(thread("T1", warning(self.head), by="owner"),))
         expect(self.ask_about(clean, done), [f"{label}/external%3A%20sensitive%20changes", "asked=True open=False"])
 
+    def test_changes_that_the_queue_does_not_take(self) -> None:
+        """The rule about workflows looks at all commits of a fork together, and counts a removed file too."""
+
+        def acceptable(pr: Any) -> bool:  # noqa: ANN401 - the class is from the script
+            github = GitHub("o/r", PAIRS)
+            page = {"pullRequest": conversation()}
+            with patch.object(github, "query", return_value=[page]), patch.object(github, "pages", return_value=[]):
+                return bool(github.details(pr, NOW).acceptable)
+
+        expect(acceptable(self.fork("src/a.rs")), expected=True)
+        expect(acceptable(self.fork(".github/workflows/a.yml", "src/b.rs")), expected=False)
+        run_git(self.remote, "switch", "--quiet", "stable")
+        self.commit(".github/b.yml")
+        run_git(self.remote, "switch", "--quiet", "--create", "removal")
+        run_git(self.remote, "rm", "--quiet", ".github/b.yml")
+        run_git(self.remote, "commit", "--quiet", "--message", "remove")
+        head = run_git(self.remote, "rev-parse", "HEAD").strip()
+        run_git(self.remote, "update-ref", "refs/heads/fix/1", head)
+        expect(acceptable(pull_request(head=head, fork=True)), expected=False)
+
+    def test_version_of_a_fork(self) -> None:
+        """The next version alone is not sensitive, but any other change of the same files is."""
+
+        def flagged(version: str, dependencies: str = "", lock: tuple[str, str] = ("", "")) -> list[str]:
+            run_git(self.remote, "switch", "--quiet", "--force-create", "fix/1", self.head)
+            head = self.bump(version, dependencies)
+            if lock[0]:
+                text = (self.remote / "Cargo.lock").read_text(encoding="utf-8")
+                head = self.commit("Cargo.lock", text.replace(*lock))
+            calls = self.ask_about(pull_request(head=head, fork=True, enabled=None), conversation())
+            return [call.removeprefix("ADD_WARNING ") for call in calls if call.startswith("ADD_WARNING")]
+
+        expect(flagged("0.1.0-alpha.4"), [])
+        expect(flagged("0.1.0-alpha.4", 'serde = "1"\n'), ["Cargo.toml"])
+        expect(flagged("0.1.0-alpha.3", 'serde = "1"\n'), ["Cargo.toml"])
+        expect(flagged("0.1.0-alpha.4", lock=('"fswap"', '"other"')), ["Cargo.lock"])
+        # The version of another package.
+        expect(flagged("0.1.0-alpha.4", lock=('"0.1.0"', '"0.2.0"')), ["Cargo.lock"])
+        # The lock file has another version than the manifest.
+        expect(flagged("0.1.0-alpha.4", lock=("alpha.4", "alpha.9")), ["Cargo.lock"])
+        # A jump, a release, the version before, and what is no version or uses the digits of other scripts.
+        jumps = ("99.0.0", "0.1.0-alpha.5", "0.1.0-alpha.999999999", "0.1.0", "0.1.0-alpha.2", "00.1.0-alpha.04")
+        for version in (*jumps, "0.1.0-x", "0.1", "", "0.1.\u0661", "1" * 5000 + ".0.0"):
+            with self.subTest(version=version):
+                expect(flagged(version), ["Cargo.lock", "Cargo.toml"])
+
+    def test_manifests_that_cannot_be_read(self) -> None:
+        """No content of a fork keeps the warnings about its other files away, or breaks the run."""
+        labels = frozenset({queue["SENSITIVE_LABEL"]})
+
+        def flagged(head: str) -> list[str]:
+            pr = pull_request(head=head, fork=True, enabled=None, labels=labels)
+            return [call for call in self.ask_about(pr, conversation()) if call.startswith("ADD_WARNING")]
+
+        def removed() -> None:
+            run_git(self.remote, "switch", "--quiet", "--force-create", "fix/1", self.head)
+            self.commit("build.rs")
+            run_git(self.remote, "rm", "--quiet", "Cargo.toml")
+
+        for text in ("a = " + "1" * 5000, "a = " + "[" * 100000, "[", "\0"):
+            with self.subTest(text=text[:10]):
+                removed()
+                expect(flagged(self.commit("Cargo.toml", text)), ["ADD_WARNING build.rs", "ADD_WARNING Cargo.toml"])
+        removed()
+        expect(
+            flagged(self.commit("Cargo.toml/x")),
+            ["ADD_WARNING build.rs", "ADD_WARNING Cargo.toml", "ADD_WARNING Cargo.toml/x"],
+        )
+        removed()
+        (self.remote / "Cargo.toml").symlink_to("src")
+        expect(flagged(self.commit("src/b.rs")), ["ADD_WARNING build.rs", "ADD_WARNING Cargo.toml"])
+        removed()
+        run_git(self.remote, "update-index", "--add", "--cacheinfo", f"160000,{self.head},Cargo.toml")
+        run_git(self.remote, "commit", "--quiet", "--message", "module")
+        head = run_git(self.remote, "rev-parse", "HEAD").strip()
+        expect(flagged(head), ["ADD_WARNING build.rs", "ADD_WARNING Cargo.toml"])
+        run_git(self.remote, "reset", "--quiet", "--hard")
+
     def test_approval_on_an_old_page(self) -> None:
-        """GitHub stores an approval with the newest commit, but it counts only when somebody has confirmed that one."""
+        """GitHub stores an approval with the newest commit, so only the conversation about that one counts."""
         policy = (queue["APPROVED"], "success", 60)
-        opinion = {"state": "APPROVED", "author": {"__typename": "User"}, "commit": {"oid": "newer"}}
+        opinion = {"state": "APPROVED", "author": {"__typename": "User"}}
         pr = pull_request(head="newer", fork=True)
-        for confirmed, expected in ((True, "START_CHECKS"), (False, "LEAVE")):
-            with self.subTest(confirmed=confirmed):
-                expect(next_steps([pr], runs=[policy], opinions=[opinion], confirmed=confirmed), [expected])
+        for confirmed, expected in ((True, "START_CHECKS"), (False, "PARK")):
+            for opinions in ([], [opinion]):
+                with self.subTest(confirmed=confirmed, opinions=opinions):
+                    expect(next_steps([pr], runs=[policy], opinions=opinions, confirmed=confirmed), [expected])
 
     def test_change_of_the_target(self) -> None:
         """The changes depend on the target, so the conversations are replaced, also for the same head."""
@@ -1968,25 +2201,21 @@ class UpdateTest(TestCase):
         page = conversation(threads=others)
         expect(self.ask_about(pr, page), ["asked=True open=False"])
 
-    def test_who_approves(self) -> None:
-        """Only the approval of the last commit by a person counts, and no other person may object."""
+    def test_who_objects(self) -> None:
+        """A person who requests changes stops a fork, and a bot does not."""
         for opinions, expected in (
-            ([("User", "APPROVED", "head")], True),
-            ([("User", "APPROVED", "older")], False),
-            ([("Bot", "APPROVED", "head")], False),
-            ([("User", "DISMISSED", "head")], False),
-            ([("User", "APPROVED", "head"), ("User", "CHANGES_REQUESTED", "older")], False),
-            ([("User", "APPROVED", "head"), ("Bot", "CHANGES_REQUESTED", "head")], True),
-            ([], False),
+            ([], "START_CHECKS"),
+            ([("User", "APPROVED")], "START_CHECKS"),
+            ([("User", "DISMISSED")], "START_CHECKS"),
+            ([("User", "CHANGES_REQUESTED")], "PARK"),
+            ([("User", "APPROVED"), ("User", "CHANGES_REQUESTED")], "PARK"),
+            ([("Bot", "CHANGES_REQUESTED")], "START_CHECKS"),
         ):
             with self.subTest(opinions=opinions):
-                reviews = [
-                    {"state": state, "author": {"__typename": kind}, "commit": {"oid": head}}
-                    for kind, state, head in opinions
-                ]
-                pr = pull_request(head="head", fork=True)
+                reviews = [{"state": state, "author": {"__typename": kind}} for kind, state in opinions]
+                pr = pull_request(fork=True)
                 steps = next_steps([pr], runs=((queue["APPROVED"], "success", 10),), opinions=reviews)
-                expect(steps, ["START_CHECKS" if expected else "LEAVE"])
+                expect(steps, [expected])
 
     def test_names_of_authors(self) -> None:
         """No name of an author breaks an update, and one that git does not accept is left out."""

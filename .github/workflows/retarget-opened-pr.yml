@@ -18,9 +18,10 @@ jobs:
   screen:
     concurrency: screen-pr-${{ github.event.pull_request.number }}
     name: Check issue assignment
+    # The event does not always tell that the author is new here, so the script asks GitHub.
     if: >-
       github.event.pull_request.user.type == 'User' &&
-      contains(fromJSON('["FIRST_TIMER","FIRST_TIME_CONTRIBUTOR"]'), github.event.pull_request.author_association)
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR","CONTRIBUTOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -34,8 +35,11 @@ jobs:
           persist-credentials: false
 
       - name: Check first contribution
-        run: bash build/ci/retarget-prs.sh "${REPO:?}" "${PR_NUMBER:?}" screen
+        run: |
+          echo "The event says: $ASSOCIATION"
+          bash build/ci/retarget-prs.sh "${REPO:?}" "${PR_NUMBER:?}" screen
         env:
+          ASSOCIATION: ${{ github.event.pull_request.author_association }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
