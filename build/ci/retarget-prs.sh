@@ -95,6 +95,13 @@ check_assignment() {
 }
 
 if [[ ${3:-} == screen ]]; then
+    # GitHub takes an author for a new one until a commit is on master, which gets the merged ones with a release.
+    author=$(gh api "repos/$repo/pulls/$number" --jq .user.login)
+    merged=$(gh api --method GET search/issues -f q="repo:$repo is:pr is:merged author:$author" --jq .total_count)
+    if ((merged > 0)); then
+        echo "The repository has merged a pull request of this author before."
+        exit 0
+    fi
     check_assignment
     # A retry after a failed close can reuse the neutral instructions.
     notice=$(gh api --paginate "repos/$repo/issues/$number/comments" --jq '

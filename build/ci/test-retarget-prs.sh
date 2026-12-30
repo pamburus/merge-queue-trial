@@ -65,6 +65,11 @@ gh() {
                 )} | if $duplicate then .tree += [.tree[0]] else . end'
             ;;
         'api --method')
+            if [[ "$4" == search/issues ]]; then
+                [[ "$6" == 'q=repo:owner/hl is:pr is:merged author:newcomer' ]] || return 1
+                echo "${MERGED:-0}"
+                return 0
+            fi
             [[ "$3 $4 $6 $8 ${10}" == "GET repos/owner/hl/pulls state=open base=develop head=${DUPLICATE_HEAD:-}" ]] || return 0
             jq -n --argjson number 40 '[{number: $number}]' | jq -r "${12}"
             ;;
@@ -242,7 +247,7 @@ export GH_TOKEN=fake GITHUB_API_URL=https://example.invalid
 
 screen() {
     jq --arg body "$1" --arg association "${2:-FIRST_TIME_CONTRIBUTOR}" '
-        .body = $body | .author_association = $association | .user = {id: 42, type: "User"}
+        .body = $body | .author_association = $association | .user = {id: 42, type: "User", login: "newcomer"}
     ' "$test_dir/6.json" > "$test_dir/13.json"
     bash "$script" owner/hl 13 screen
 }
@@ -275,6 +280,10 @@ screen 'Issue: #999' > "$test_dir/actual" || status=$?
 [[ "$status" != 0 && ! -s "$test_dir/actual" ]]
 
 rm -f "$test_dir/notice"
+status=0
+MERGED=1 screen 'Issue: none' > "$test_dir/actual"
+[[ "$(cat "$test_dir/actual")" == 'The repository has merged a pull request of this author before.' ]]
+
 status=0
 FAIL_CLOSE=13 screen 'Issue: none' NONE > "$test_dir/actual" || status=$?
 [[ "$status" == 1 ]]
