@@ -105,7 +105,12 @@ check_assignment() {
 if [[ ${3:-} == screen ]]; then
     # GitHub takes an author for a new one until a commit is on master, which gets the merged ones with a release.
     author=$(gh api "repos/$repo/pulls/$number" --jq .user.login)
-    merged=$(gh api --method GET search/issues -f q="repo:$repo is:pr is:merged author:$author" --jq .total_count)
+    # GitHub refuses the search for an author that it hides from others, and then none is known.
+    if ! merged=$(gh api --method GET search/issues -f q="repo:$repo is:pr is:merged author:$author" \
+        --jq .total_count 2>&1); then
+        [[ "$merged" == *'(HTTP 422)'* ]] || { echo "$merged" >&2; exit 1; }
+        merged=0
+    fi
     if ((merged > 0)); then
         echo "The repository has merged a pull request of this author before."
         exit 0
@@ -128,12 +133,18 @@ See [First-time contributors](https://github.com/$repo/blob/master/CONTRIBUTING.
     exit 0
 fi
 
-# A maintainer may already have moved or closed the PR since the opening event.
+# A maintainer may already have moved or closed the PR since the opening event. An earlier attempt of this job may have
+# moved it as well, and left it closed, which its comment tells.
+marker='<!-- hl-routing -->'
 current=$(gh api "repos/$repo/pulls/$number" --jq '
-    select(.state == "open" and .base.ref == "master")
-    | [.head.ref, .head.repo.full_name == .base.repo.full_name, .head.label, .head.sha] | @tsv')
-[[ -n "$current" ]] || exit 0
-IFS=$'\t' read -r head_ref same_repo head_label head_sha <<< "$current"
+    [.state, .base.ref, .head.ref, .head.repo.full_name == .base.repo.full_name, .head.label, .head.sha] | @tsv')
+IFS=$'\t' read -r state base head_ref same_repo head_label head_sha <<< "$current"
+noted=
+if [[ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ]]; then
+    noted=$(gh api --paginate "repos/$repo/issues/$number/comments" --jq '
+        .[] | select(.user.type == "Bot" and (.body | startswith("'"$marker"'"))) | .id')
+fi
+[[ ( "$state" == open && "$base" == master ) || ( -n "$noted" && "$base" == develop ) ]] || exit 0
 
 # Reserved branches, and those of Renovate for master, request the master path. Its required check decides eligibility.
 if [[ "$same_repo" == true && ( "$head_ref" == automation/master/* || "$head_ref" == renovate/master-* ) ]]; then
@@ -144,7 +155,10 @@ fi
 if [[ "$same_repo" == true && ( "$head_ref" == develop || "$head_ref" == stable || "$head_ref" == release/* ) ]]; then
     close_pr
     comment "The \`master\` branch receives product changes through releases. Changes from \`$head_ref\` reach it with the next release, so this pull request is closed."
-else
+    exit 0
+fi
+
+if [[ "$base" == master ]]; then
     # GitHub accepts only one open pull request from a branch to a target.
     other=$(gh api --method GET "repos/$repo/pulls" -f state=open -f base=develop -f head="$head_label" \
         --jq '.[0].number // empty')
@@ -153,20 +167,30 @@ else
         close_pr
         exit 0
     fi
+    # The comment comes first, so that another attempt of this job knows that it has to go on.
+    [[ -n "$noted" ]] || comment "$marker
+The base branch is changed to \`develop\`. The \`master\` branch receives product changes through releases and reserves direct pull requests for default-branch automation."
     gh api --silent --method PATCH "repos/$repo/pulls/$number" -f base=develop
-    comment "The base branch has been changed to \`develop\`. The \`master\` branch receives product changes through releases and reserves direct pull requests for default-branch automation."
-    # The checks that have started are for master. A branch that is behind gets new ones with its next update. For any
-    # other one, only opening the pull request again starts them.
-    behind=$(gh api "repos/$repo/compare/develop...$head_sha?per_page=1" --jq .behind_by)
-    if [[ "$behind" == 0 ]]; then
-        close_pr
-        for pause in 2 5 10 0; do
-            if gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=open; then
-                exit 0
-            fi
-            sleep "$pause"
-        done
-        echo "The pull request is closed and has to be opened again by hand." >&2
-        exit 1
-    fi
 fi
+
+# The checks that have started are for master. A branch that is behind gets new ones with its next update. For any other
+# one, only opening the pull request again starts them.
+behind=$(gh api "repos/$repo/compare/develop...$head_sha?per_page=1" --jq .behind_by)
+[[ "$behind" == 0 ]] || exit 0
+if [[ "$state" == closed ]]; then
+    # Somebody else may have closed it since.
+    closer=$(gh api "repos/$repo/issues/$number" --jq '.closed_by.type // empty')
+    [[ "$closer" == Bot ]] || exit 0
+else
+    [[ "$(gh api "repos/$repo/pulls/$number" --jq .state)" == open ]] || exit 0
+    close_pr
+fi
+for pause in 2 5 10 0; do
+    if gh api --silent --method PATCH "repos/$repo/pulls/$number" -f state=open; then
+        exit 0
+    fi
+    sleep "$pause"
+done
+comment "This pull request was closed only to start its checks for \`develop\`, and could not be opened again. A maintainer has to do that." || true
+echo "The pull request is closed. Run this job again, or open the pull request by hand." >&2
+exit 1
