@@ -31,7 +31,7 @@ jobs:
             exit 0
           fi
           # The gate runs in the later attempts of the run, which the first one leaves out.
-          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci-full.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=1"
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci-extended.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=1"
           while run=$(gh api "$runs" --jq '.workflow_runs[0] | select(.) | "\(.id) \(.status)"') && [[ -n "$run" ]]; do
             # GitHub refuses to run again what still runs.
             if [[ "${run#* }" == completed ]]; then
