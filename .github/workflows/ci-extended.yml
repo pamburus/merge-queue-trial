@@ -1,7 +1,7 @@
 name: CI
 # The queue starts the expensive checks of a pull request by a second attempt of this run.
 run-name: >-
-  ${{ github.event_name == 'pull_request' && format('Checks for #{0} into {1}', github.event.pull_request.number, github.base_ref) || '' }}
+  ${{ github.event_name == 'pull_request' && format('Extended checks for #{0} into {1}', github.event.pull_request.number, github.base_ref) || '' }}
 
 on:
   push:
