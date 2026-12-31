@@ -1,0 +1,23 @@
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      prepared-patch:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile for ${{ matrix.name }}
+    runs-on: ubuntu-26.04
+    strategy:
+      matrix:
+        name: [linux-x86-gnu, linux-x86-musl, linux-arm-gnu, linux-arm-musl, macos-x86, macos-arm, macos-universal, windows-x86, windows-arm]
+    steps:
+      - env:
+          PATCH: ${{ inputs.prepared-patch }}
+        run: test "$PATCH" = abc

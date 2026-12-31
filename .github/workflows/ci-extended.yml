@@ -61,9 +61,22 @@ jobs:
       pull-requests: read
     uses: ./.github/workflows/ci-perf-gate.yml
 
-  rehearse:
+  prepare-release:
     name: Rehearse
     if: *due
     permissions:
       contents: read
     uses: ./.github/workflows/ci-release.yml
+
+  rehearse:
+    name: Rehearse
+    needs: prepare-release
+    if: >-
+      (github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'master' || github.run_attempt > 1))) &&
+      needs.prepare-release.outputs.patch != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      prepared-patch: ${{ needs.prepare-release.outputs.patch }}
