@@ -8,7 +8,7 @@ name: Hourly
 # no activity for 60 days, and then none of its other triggers works either.
 "on":
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '17 * * * *'
 
 permissions: {}
 
