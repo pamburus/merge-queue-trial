@@ -83,7 +83,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -103,15 +103,11 @@ type Key = tuple[str, int]
 STATUS = "PR / Queue"
 # The workflow whose run for a pull request starts the extended checks in its second attempt.
 EXTENDED = ".github/workflows/ci-extended.yml"
-# The titles that the runs of these workflows must have, with the number of the pull request and the target. A run of
-# any other workflow can have one of this form, and then it must be right too.
-TITLES = {
-    EXTENDED: "Extended checks for #{} into {}",
-    ".github/workflows/ci-pr-policy.yml": "Policy for #{} into {}",
-}
+POLICY = ".github/workflows/ci-pr-policy.yml"
 ACTIONS = 15368
-# The title of a pull request, which its runs have by default, starts with a type and a colon.
-NAMED = re.compile(r"[^:]+ for #([0-9]+) into (\S+)")
+# The title that a run must have to count, with the number of the pull request and the target. By default a run has the
+# title of the pull request, which starts with a type and a colon.
+TITLE = re.compile(r"[^:]+ for #([0-9]+) into (\S+)")
 RUN_URL = re.compile(r"/actions/runs/([0-9]+)/")
 # A result of the gate counts only for the acceptance that it was made with.
 GATE: Key = ("Performance / Gate", ACTIONS)
@@ -612,10 +608,18 @@ def belongs(run: dict[str, Any], pr: PullRequest) -> bool:
         return False
     if run["conclusion"] == HELD:
         return True
-    if title := TITLES.get(workflow(run)):
-        return bool(run["display_title"] == title.format(pr.number, pr.target))
-    named = NAMED.fullmatch(run["display_title"])
-    return named is None or named.groups() == (str(pr.number), pr.target)
+    title = TITLE.fullmatch(run["display_title"])
+    return title is not None and title.groups() == (str(pr.number), pr.target)
+
+
+def is_moved(runs: Iterable[dict[str, Any]], own: Container[str], pr: PullRequest) -> bool:
+    """Tell whether a workflow with checks has run for the branch of a pull request, but not for it and its target."""
+    return any(
+        workflow(run) not in own
+        and is_from(run, pr)
+        and (workflow(run) in {EXTENDED, POLICY} or TITLE.fullmatch(run["display_title"]))
+        for run in runs
+    )
 
 
 def own_runs(runs: Iterable[dict[str, Any]], pr: PullRequest) -> dict[str, dict[str, Any]]:
@@ -1330,7 +1334,7 @@ class GitHub:
         pr = replace(
             pr,
             run=extended_run(own),
-            moved=any(workflow(run) in TITLES.keys() - own.keys() and is_from(run, pr) for run in runs),
+            moved=is_moved(runs, own, pr),
             held=any(run["conclusion"] == HELD for run in own.values()),
         )
         return replace(with_history(pr, statuses), checks=checks), timeline
