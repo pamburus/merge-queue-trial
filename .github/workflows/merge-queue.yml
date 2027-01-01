@@ -6,9 +6,10 @@ name: Merge / Queue
 # only delays the queue.
 #
 # While a pull request is left in a queue, a job waits for a timer and then starts the next run. The timer is the wait
-# timer of the environment "merge-queue-timer", which needs no runner. While the queues are empty, only the schedule runs.
+# timer of the environment "merge-queue-timer", which needs no runner. While the queues are empty, the workflow only looks
+# once an hour.
 #
-# If a run of the timer is cancelled or fails, the next event or the schedule starts the queue again. A run started by
+# If a run of the timer is cancelled or fails, the next event starts the queue again, within an hour. A run started by
 # hand only shows the next step, unless told otherwise.
 "on":
   # The end of the checks of a pull request, and the start of those of a push, after which the next pull request has its
@@ -16,15 +17,14 @@ name: Merge / Queue
   # admits only the branches that it lists. The signal tells that auto-merge was enabled. On a pull request from a fork,
   # GitHub holds back each run until a maintainer approves it, the signal too, and sends no event before.
   workflow_run:
-    workflows: [CI, Code scanning, Issue Resolution Signal, Release Rehearsal]
+    workflows: [CI, Code scanning, Hourly, Issue Resolution Signal, Release Rehearsal]
     types: [requested, completed]
   # The checks of other apps. Those of GitHub Actions do not start this event.
   check_run:
     types: [completed]
-  # For what GitHub sends no event about, such as auto-merge on a pull request from a fork while all queues are empty. The
-  # schedule finds it within an hour, and the comment /queue on a pull request at once. Both run from the default branch.
-  schedule:
-    - cron: "*/5 * * * *"
+  # GitHub sends no event for some changes, such as auto-merge on a pull request from a fork while all queues are empty.
+  # The comment /queue on a pull request starts the queue then. Without it, the workflow Hourly does, whose end it listens
+  # to.
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -44,6 +44,7 @@ jobs:
       (github.event.action == 'completed' && github.event.workflow_run.event == 'pull_request' &&
       (github.event.workflow_run.name != 'Issue Resolution Signal' ||
       github.event.workflow_run.display_title == 'Auto-merge enabled')) ||
+      (github.event.action == 'completed' && github.event.workflow_run.event == 'schedule') ||
       (github.event.action == 'requested' && github.event.workflow_run.event == 'push')) &&
       (github.event_name != 'check_run' ||
       contains(fromJSON('["codecov", "coderabbitai"]'), github.event.check_run.app.slug)) &&
@@ -99,8 +100,7 @@ jobs:
         timeout-minutes: 3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The event of a schedule does not name the default branch, but its ref is that branch.
-          ref: ${{ github.event.repository.default_branch || github.ref_name }}
+          ref: ${{ github.event.repository.default_branch }}
           ssh-key: ${{ secrets.FORWARD_MERGE_DEPLOY_KEY }}
 
       - name: Take the next step
@@ -159,7 +159,7 @@ jobs:
       - name: Start the next run
         env:
           GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           rules='[.protection_rules[] | select(.type == "wait_timer") | .wait_timer] | add // 0'
           # A failed request can write its error to the output, so only the output of the one that succeeds counts.
