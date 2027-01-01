@@ -83,7 +83,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Container, Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -103,6 +103,7 @@ type Key = tuple[str, int]
 STATUS = "PR / Queue"
 # The workflow whose run for a pull request starts the extended checks in its second attempt.
 EXTENDED = ".github/workflows/ci-extended.yml"
+# It runs for each pull request, on every line, as the one before does.
 POLICY = ".github/workflows/ci-pr-policy.yml"
 ACTIONS = 15368
 # The title that a run must have to count, with the number of the pull request and the target. By default a run has the
@@ -610,16 +611,6 @@ def belongs(run: dict[str, Any], pr: PullRequest) -> bool:
         return True
     title = TITLE.fullmatch(run["display_title"])
     return title is not None and title.groups() == (str(pr.number), pr.target)
-
-
-def is_moved(runs: Iterable[dict[str, Any]], own: Container[str], pr: PullRequest) -> bool:
-    """Tell whether a workflow with checks has run for the branch of a pull request, but not for it and its target."""
-    return any(
-        workflow(run) not in own
-        and is_from(run, pr)
-        and (workflow(run) in {EXTENDED, POLICY} or TITLE.fullmatch(run["display_title"]))
-        for run in runs
-    )
 
 
 def own_runs(runs: Iterable[dict[str, Any]], pr: PullRequest) -> dict[str, dict[str, Any]]:
@@ -1334,7 +1325,7 @@ class GitHub:
         pr = replace(
             pr,
             run=extended_run(own),
-            moved=is_moved(runs, own, pr),
+            moved=any(workflow(run) in {EXTENDED, POLICY} - own.keys() and is_from(run, pr) for run in runs),
             held=any(run["conclusion"] == HELD for run in own.values()),
         )
         return replace(with_history(pr, statuses), checks=checks), timeline

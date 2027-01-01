@@ -858,14 +858,17 @@ class ReadTest(TestCase):
             ([run_of(sibling, 3, **policy), run_of(pr, 4, **policy)], None, False, False, False),
             # And for those of any other workflow.
             ([run_of(pr, 3, **other)], None, False, False, True),
-            ([run_of(sibling, 3, **other)], None, True, False, False),
-            ([run_of(before, 3, **other)], None, True, False, False),
             ([run_of(sibling, 3, **other), run_of(pr, 4, **other)], None, False, False, False),
+            # It can exist only on the other line, such as the stress test, so it does not tell that the target changed.
+            ([run_of(sibling, 3, **other)], None, False, False, False),
+            ([run_of(before, 2, **other), run_of(pr, 3, **good), run_of(pr, 4, **policy)], 3, False, False, True),
+            # The policy runs by itself when the target changes, but the extended checks do not.
+            ([run_of(before, 3, **good), run_of(pr, 4, **policy)], None, True, False, False),
             # The title is the one of the pull request. A workflow without checks can have it, so it is no evidence.
             ([run_of(pr, 3, **other, display_title="a change")], None, False, False, False),
             ([run_of(pr, 3, **other, display_title="fix: backport for #1 into stable")], None, False, False, False),
             # GitHub tells another number than the title, or several.
-            ([run_of(pr, 3, **other, pull_requests=[{"number": 2}])], None, True, False, False),
+            ([run_of(pr, 3, **other, pull_requests=[{"number": 2}])], None, False, False, False),
             ([run_of(pr, 3, **other, pull_requests=[{"number": 1}, {"number": 2}])], None, False, False, True),
             # Nothing is known about the run, or it is another one.
             ([], None, False, False, False),
