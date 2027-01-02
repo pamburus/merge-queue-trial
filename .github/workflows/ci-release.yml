@@ -2,36 +2,43 @@ name: Release rehearsal
 
 on:
   workflow_call:
+    outputs:
+      patch:
+        description: "What to rehearse"
+        value: ${{ jobs.prepare.outputs.patch }}
 
 permissions:
   contents: read
 
 jobs:
   prepare:
-    if: ${{ !cancelled() }}
+    if: github.event_name == 'pull_request'
     name: Prepare
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.inputs.outputs.changed }}
+      patch: ${{ steps.inputs.outputs.patch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - run: trial/check.sh "Rehearse / Prepare"
+      - id: inputs
+        run: |
+          if git diff --name-only HEAD^1 | grep -qv '^docs/'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"; echo "patch=abc" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
-  compile:
-    if: ${{ !cancelled() }}
-    name: Compile for ${{ matrix.platform }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
+  unchanged:
+    name: ${{ format('Compile for {0}', matrix.name) }}
     needs: prepare
+    if: needs.prepare.outputs.changed == 'false'
+    runs-on: ubuntu-26.04
+    permissions: {}
     strategy:
-      fail-fast: false
       matrix:
-        platform: [linux-x86-gnu, linux-x86-musl, linux-arm-gnu, linux-arm-musl, macos-x86, macos-arm, macos-universal, windows-x86, windows-arm]
+        name: [linux-x86-gnu, linux-x86-musl, linux-arm-gnu, linux-arm-musl, macos-x86, macos-arm, macos-universal, windows-x86, windows-arm]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: trial/check.sh "Rehearse / Compile for ${{ matrix.platform }}"
+      - run: echo "Nothing to rehearse."

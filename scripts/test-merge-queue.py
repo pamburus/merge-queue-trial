@@ -11,7 +11,7 @@ import os
 import runpy
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -40,8 +40,7 @@ NOW = datetime(2026, 12, 27, 12, tzinfo=UTC)
 LONG_AGO = queue["LONG_AGO"]
 # Both are from GitHub Actions, as the gate is.
 ACTIONS = queue["GATE"][1]
-POLICY = ".github/workflows/ci-pr-policy.yml"
-TITLES = {queue["FULL"]: "Checks for #{} into {}", POLICY: "Policy for #{} into {}"}
+POLICY = queue["POLICY"]
 LINT, BUILD = ("Lint", ACTIONS), ("Build", ACTIONS)
 REQUIRED = frozenset({LINT, BUILD, REVIEW_CHECK})
 PASSED = {LINT: Check("SUCCESS"), BUILD: Check("SUCCESS")}
@@ -76,8 +75,8 @@ def requested(minutes: int = 1, first: int | None = None, **changes: Any) -> dic
 
 
 def run_of(pr: Any, number: int, **changes: Any) -> dict[str, Any]:  # noqa: ANN401 - the class is from the script
-    """Return a run for a pull request in the form of a response of GitHub, by default of the expensive checks."""
-    path = changes.pop("path", queue["FULL"])
+    """Return a run for a pull request in the form of a response of GitHub, by default of the extended checks."""
+    path = changes.pop("path", queue["EXTENDED"])
     run = {
         "id": number,
         "run_number": number,
@@ -88,7 +87,7 @@ def run_of(pr: Any, number: int, **changes: Any) -> dict[str, Any]:  # noqa: ANN
         "head_sha": pr.head,
         "status": "completed",
         "conclusion": "skipped",
-        "display_title": TITLES.get(path, "a change").format(pr.number, pr.target),
+        "display_title": f"Checks for #{pr.number} into {pr.target}",
         "created_at": (NOW - timedelta(minutes=5)).isoformat(),
     }
     return run | changes
@@ -827,7 +826,7 @@ class ReadTest(TestCase):
                 expect(queue["latest"](runs)[REVIEW_CHECK].conclusion, expected)
 
     def test_runs_of_other_pull_requests(self) -> None:
-        """A result counts only from a run that is known to be for this pull request, and its target if that matters."""
+        """A result counts only from a run whose title names this pull request and its target."""
         pr = pull_request(repository="R1")
         good: dict[str, Any] = {"run_attempt": 2, "conclusion": "success"}
         policy, other = ({"path": path, "conclusion": "success"} for path in (POLICY, ".github/workflows/other.yml"))
@@ -850,20 +849,26 @@ class ReadTest(TestCase):
             # The checks of the one before do not count any more, for GitHub neither, such as after a reopening.
             ([own, run_of(pr, 4)], 4, False, False, False),
             ([run_of(sibling, 3, **good), run_of(pr, 4)], 4, False, False, False),
-            # The policy depends on the target as well, and a line without its new title gives no evidence.
+            # The same goes for the policy, and a line without its title gives no evidence.
             ([run_of(pr, 3, **policy)], None, False, False, True),
             ([run_of(pr, 3, **policy), run_of(pr, 4, **policy)], None, False, False, True),
             ([run_of(sibling, 3, **policy)], None, True, False, False),
             ([run_of(before, 3, **policy)], None, True, False, False),
             ([run_of(pr, 3, **policy, display_title="a change")], None, True, False, False),
             ([run_of(sibling, 3, **policy), run_of(pr, 4, **policy)], None, False, False, False),
-            # So do those of any other workflow, as soon as its title tells.
-            ([run_of(pr, 3, **other, display_title="Basics for #1 into stable")], None, False, False, True),
-            ([run_of(sibling, 3, **other, display_title="Basics for #2 into develop")], None, False, False, False),
-            ([run_of(before, 3, **other, display_title="Basics for #1 into develop")], None, False, False, False),
-            # Without it, or the word of GitHub, only the branch and the commit are known.
-            ([run_of(sibling, 3, **other)], None, False, False, True),
-            ([run_of(sibling, 3, **other, pull_requests=[{"number": 2}])], None, False, False, False),
+            # And for those of any other workflow.
+            ([run_of(pr, 3, **other)], None, False, False, True),
+            ([run_of(sibling, 3, **other), run_of(pr, 4, **other)], None, False, False, False),
+            # It can exist only on the other line, such as the stress test, so it does not tell that the target changed.
+            ([run_of(sibling, 3, **other)], None, False, False, False),
+            ([run_of(before, 2, **other), run_of(pr, 3, **good), run_of(pr, 4, **policy)], 3, False, False, True),
+            # The policy runs by itself when the target changes, but the extended checks do not.
+            ([run_of(before, 3, **good), run_of(pr, 4, **policy)], None, True, False, False),
+            # The title is the one of the pull request. A workflow without checks can have it, so it is no evidence.
+            ([run_of(pr, 3, **other, display_title="a change")], None, False, False, False),
+            ([run_of(pr, 3, **other, display_title="fix: backport for #1 into stable")], None, False, False, False),
+            # GitHub tells another number than the title, or several.
+            ([run_of(pr, 3, **other, pull_requests=[{"number": 2}])], None, False, False, False),
             ([run_of(pr, 3, **other, pull_requests=[{"number": 1}, {"number": 2}])], None, False, False, True),
             # Nothing is known about the run, or it is another one.
             ([], None, False, False, False),
@@ -1295,7 +1300,7 @@ class WriteTest(TestCase):
         *,
         now: dict[str, object] | None = None,
         comments: list[dict[str, object]] | None = None,
-        run: dict[str, object] | None = None,
+        run: Mapping[str, object] | None = None,
         fail: str = "",
         **changes: Any,  # noqa: ANN401 - as pull_request
     ) -> list[str]:
@@ -1435,13 +1440,14 @@ class WriteTest(TestCase):
             conversation(),
         )
         held: dict[str, object] = {"conclusion": queue["HELD"], "display_title": "a change"}
-        for step, now in product(("APPROVE", "ACCEPT"), taken_back):
+        steps: dict[str, dict[str, object]] = {"APPROVE": held, "START_CHECKS": {}, "ACCEPT": held}
+        for step, now in product(steps, taken_back):
             with self.subTest(step=step, now=now):
-                expect(self.calls(step, now=now, run=held, fork=True), [])
-        for step in ("APPROVE", "ACCEPT"):
-            expect(bool(self.calls(step, run=held, fork=True)), expected=True)
+                expect(self.calls(step, now=now, run=steps[step], fork=True), [])
+        for step, run in steps.items():
+            expect(bool(self.calls(step, run=run, fork=True)), expected=True)
             # A pull request of this repository needs none.
-            expect(bool(self.calls(step, now=conversation(), run=held)), expected=True)
+            expect(bool(self.calls(step, now=conversation(), run=run)), expected=True)
 
     def test_approval_of_the_same_branch(self) -> None:
         """GitHub does not tell the pull request of a run that waits, so those of the branch and commit are approved."""
@@ -2508,7 +2514,7 @@ class UpdateTest(TestCase):
         policy, pr = (queue["APPROVED"], "failure", 60), pull_request(fork=True)
         for held, expected in (
             (".github/workflows/ci-pr-policy.yml", "APPROVE"),
-            (queue["FULL"], "APPROVE"),
+            (queue["EXTENDED"], "APPROVE"),
             # GitHub holds back all of them, and any can have a required check.
             (".github/workflows/other.yml", "APPROVE"),
         ):

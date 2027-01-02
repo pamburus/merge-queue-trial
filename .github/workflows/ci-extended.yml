@@ -1,7 +1,7 @@
 name: CI
 # The queue starts the expensive checks of a pull request by a second attempt of this run.
 run-name: >-
-  ${{ github.event_name == 'pull_request' && format('Checks for #{0} into {1}', github.event.pull_request.number, github.base_ref) || '' }}
+  ${{ github.event_name == 'pull_request' && format('Extended checks for #{0} into {1}', github.event.pull_request.number, github.base_ref) || '' }}
 
 on:
   push:
@@ -61,9 +61,22 @@ jobs:
       pull-requests: read
     uses: ./.github/workflows/ci-perf-gate.yml
 
-  rehearse:
+  prepare-release:
     name: Rehearse
     if: *due
     permissions:
       contents: read
     uses: ./.github/workflows/ci-release.yml
+
+  rehearse:
+    name: Rehearse
+    needs: prepare-release
+    if: >-
+      (github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'master' || github.run_attempt > 1))) &&
+      needs.prepare-release.outputs.patch != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      prepared-patch: ${{ needs.prepare-release.outputs.patch }}

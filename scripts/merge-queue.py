@@ -13,17 +13,16 @@ and takes the next step for the first of them:
    program. Pull requests do not have to bump the version themselves, and their versions never conflict. One that brings
    an allowed next version keeps it. To develop, that can also be the first pre-release of the next minor or major
    version. One to master never gets any.
-2. Start another attempt of the run of the expensive checks. The first one, which each push starts, leaves them out. For
+2. Start another attempt of the run of the extended checks. The first one, which each push starts, leaves them out. For
    a fork, the approval of a maintainer is another attempt already.
 3. Add the label that starts the review of CodeRabbit, once every other required check has passed.
 4. Set the status that lets auto-merge merge the pull request.
 
 A pull request leaves the queue when it has a conflict, a failed check or an open review thread, or when its checks take
 too long: a comment says why and what to do, the status fails, and auto-merge is disabled. The comment is updated while
-other checks still fail. A person can put it
-back by enabling auto-merge again, while a bot can do so only with a new commit. Failed checks count only once the
-branch is up to date, because its target may have solved them. When the checks do not even start, the pull requests
-behind it can go on.
+other checks still fail. A person can put it back by enabling auto-merge again, while a bot can do so only with a new
+commit. The queue then hides the comment. Failed checks count only once the branch is up to date, because its target may
+have solved them. When the checks do not even start, the pull requests behind it can go on.
 
 A pull request waits for its review without a limit. While CodeRabbit is rate-limited or does not answer, the queue asks
 again and again, but not while a review runs. Meanwhile, only pull requests that need no review can go ahead. If it
@@ -101,16 +100,14 @@ type Key = tuple[str, int]
 
 # A ruleset has to require the status by this name.
 STATUS = "PR / Queue"
-# The workflow whose run for a pull request starts the expensive checks in its second attempt.
-FULL = ".github/workflows/ci-full.yml"
-# The titles that the runs of these workflows must have, with the number of the pull request and the target. A run of
-# any other workflow can have one of this form, and then it must be right too.
-TITLES = {
-    FULL: "Checks for #{} into {}",
-    ".github/workflows/ci-pr-policy.yml": "Policy for #{} into {}",
-}
+# The workflow whose run for a pull request starts the extended checks in its second attempt.
+EXTENDED = ".github/workflows/ci-extended.yml"
+# It runs for each pull request, on every line, as the one before does.
+POLICY = ".github/workflows/ci-pr-policy.yml"
 ACTIONS = 15368
-NAMED = re.compile(r".+ for #([0-9]+) into (\S+)")
+# The title that a run must have to count, with the number of the pull request and the target. By default a run has the
+# title of the pull request, which starts with a type and a colon.
+TITLE = re.compile(r"[^:]+ for #([0-9]+) into (\S+)")
 RUN_URL = re.compile(r"/actions/runs/([0-9]+)/")
 # A result of the gate counts only for the acceptance that it was made with.
 GATE: Key = ("Performance / Gate", ACTIONS)
@@ -327,6 +324,24 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
+COMMENTS = """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id body createdAt isMinimized author { __typename login } }
+      }
+    }
+  }
+}
+"""
+HIDE = """
+mutation($id: ID!) {
+  minimizeComment(input: { subjectId: $id, classifier: RESOLVED }) { minimizedComment { isMinimized } }
+}
+"""
+
 LABELED = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -378,7 +393,7 @@ class Status:
 
 @dataclass(frozen=True)
 class Run:
-    """The latest run of the expensive checks for the target of a pull request, whose first attempt leaves them out."""
+    """The latest run of the extended checks for the target of a pull request, whose first attempt leaves them out."""
 
     number: int
     attempt: int
@@ -543,6 +558,9 @@ class Repository(Protocol):
     def refresh(self, pr: PullRequest, now: datetime) -> None:
         """Bring the comment about a pull request that has left the queue up to date."""
 
+    def hide_old(self, pr: PullRequest) -> None:
+        """Hide the comments that say why a pull request had left the queue, now that it is back."""
+
 
 def latest(runs: Iterable[dict[str, Any]]) -> dict[Key, Check]:
     """Return the latest attempt of each check.
@@ -611,10 +629,8 @@ def belongs(run: dict[str, Any], pr: PullRequest) -> bool:
         return False
     if run["conclusion"] == HELD:
         return True
-    if title := TITLES.get(workflow(run)):
-        return bool(run["display_title"] == title.format(pr.number, pr.target))
-    named = NAMED.fullmatch(run["display_title"])
-    return named is None or named.groups() == (str(pr.number), pr.target)
+    title = TITLE.fullmatch(run["display_title"])
+    return title is not None and title.groups() == (str(pr.number), pr.target)
 
 
 def own_runs(runs: Iterable[dict[str, Any]], pr: PullRequest) -> dict[str, dict[str, Any]]:
@@ -622,9 +638,9 @@ def own_runs(runs: Iterable[dict[str, Any]], pr: PullRequest) -> dict[str, dict[
     return {workflow(run): run for run in runs if belongs(run, pr)}
 
 
-def full_run(own: dict[str, dict[str, Any]]) -> Run | None:
-    """Return the run of the expensive checks among those of a pull request."""
-    if (run := own.get(FULL)) is None:
+def extended_run(own: dict[str, dict[str, Any]]) -> Run | None:
+    """Return the run of the extended checks among those of a pull request."""
+    if (run := own.get(EXTENDED)) is None:
         return None
     ended, good = run["status"] == "completed", run["conclusion"] == "success"
     return Run(run["id"], run["run_attempt"], ended, good, datetime.fromisoformat(run["created_at"]))
@@ -636,12 +652,12 @@ def own_checks(
     """Return the checks of a commit that count for a pull request.
 
     GitHub shows them all on each pull request with the commit. One of GitHub Actions counts only when it comes from a
-    run that is known to belong to this one, and of the expensive checks only the latest run counts, as for GitHub. What
+    run that is known to belong to this one, and of the extended checks only the latest run counts, as for GitHub. What
     other apps report is about the commit.
     """
     runs = list(runs)
-    full = own_runs(runs, pr).get(FULL)
-    own = {run["id"] for run in runs if belongs(run, pr) and (workflow(run) != FULL or run == full)}
+    extended = own_runs(runs, pr).get(EXTENDED)
+    own = {run["id"] for run in runs if belongs(run, pr) and (workflow(run) != EXTENDED or run == extended)}
 
     def counts(check: dict[str, Any]) -> bool:
         found = RUN_URL.search(check.get("html_url") or "")
@@ -949,7 +965,7 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
 
 
 def needs_attempt(pr: PullRequest, required: frozenset[Key]) -> bool:
-    """Tell whether another attempt of the run of the expensive checks can bring what is missing.
+    """Tell whether another attempt of the run of the extended checks can bring what is missing.
 
     GitHub refuses one while the last attempt runs. What other apps report comes by itself, and a cancelled check of a
     run that has succeeded is from elsewhere, apart from the gate, whose result a label can take back.
@@ -1328,8 +1344,8 @@ class GitHub:
             checks[GATE] = replace(checks[GATE], conclusion=conclusion, started=max(times), ended=max(times))
         pr = replace(
             pr,
-            run=full_run(own),
-            moved=any(workflow(run) in TITLES.keys() - own.keys() and is_from(run, pr) for run in runs),
+            run=extended_run(own),
+            moved=any(workflow(run) in {EXTENDED, POLICY} - own.keys() and is_from(run, pr) for run in runs),
             held=any(run["conclusion"] == HELD for run in own.values()),
         )
         return replace(with_history(pr, statuses), checks=checks), timeline
@@ -1645,7 +1661,7 @@ class GitHub:
 
     def start_checks(self, pr: PullRequest) -> None:
         """Start the checks, unless all have a result or run already."""
-        if not self.unchanged(pr):
+        if not self.unchanged(pr) or not self.still_confirmed(pr):
             return
         # Another attempt needs no approval, so the queue must never start one for a commit that nobody has approved.
         # `approval_step` makes sure of it, and this looks once more right before.
@@ -1657,7 +1673,7 @@ class GitHub:
         # stays the same, it is not set again, so that they end.
         if pr.step != CHECKING:
             self.set_status(pr, "pending", CHECKING)
-        run = full_run(runs)
+        run = extended_run(runs)
         if run and needs_attempt(replace(pr, run=run), self.required(pr.target) - {REVIEW}):
             self.write(f"actions/runs/{run.number}/rerun", "--method", "POST", env=lander())
 
@@ -1730,6 +1746,15 @@ class GitHub:
         # A check that has passed in the meantime was started again, which the comment does not tell about.
         if step and step.checks:
             self.replace_comment(found[-1], step.comment(BACK))
+
+    def hide_old(self, pr: PullRequest) -> None:
+        """Hide the comments that say why a pull request had left the queue, now that it is back."""
+        pages = self.query(COMMENTS, "-F", f"number={pr.number}")
+        for comment in (comment for page in pages for comment in page["pullRequest"]["comments"]["nodes"]):
+            # A newer one is about a pull request that could not be taken out completely, which the next run does.
+            old = pr.enabled is not None and datetime.fromisoformat(comment["createdAt"]) < pr.enabled
+            if old and not comment["isMinimized"] and is_own(comment, LEFT_COMMENT):
+                self.mutate(HIDE, id=comment["id"])
 
     def start_review(self, pr: PullRequest) -> None:
         """Start the review, unless it already runs."""
@@ -1899,17 +1924,19 @@ def advance(repository: Repository, branches: list[str], *, dry_run: bool, now: 
 
 
 def tidy(repository: Repository, prs: list[PullRequest], now: datetime) -> Result:
-    """Bring the comments about those that have left up to date, and ask about forks.
+    """Bring the comments about those that have left or are back up to date, and ask about forks.
 
     An error holds up nothing else. A comment needs another run then, because maybe no check is left to start one.
     """
     left = [pr for pr in prs if pr.step == LEFT and not pr.queued and not pr.waited(now, STEP_LIMIT)]
     tasks = [(f"#{pr.number}", functools.partial(repository.refresh, pr, now), FAILED) for pr in left]
+    back = [pr for pr in prs if pr.queued]
+    hiding = [(f"#{pr.number}", functools.partial(repository.hide_old, pr), FAILED) for pr in back]
     # The forks come after the queues, so that many of them do not hold these up. A failure is no reason for another run
     # soon, because it can come from the content of a fork.
     forks = [pr for pr in prs if pr.fork]
     asking = [(f"#{pr.number}", functools.partial(repository.ask_about, pr), Result(fine=False)) for pr in forks]
-    return perform([*tasks, *asking])
+    return perform([*tasks, *hiding, *asking])
 
 
 def perform(tasks: Iterable[tuple[str, Callable[[], None], Result]]) -> Result:
