@@ -20,10 +20,9 @@ and takes the next step for the first of them:
 
 A pull request leaves the queue when it has a conflict, a failed check or an open review thread, or when its checks take
 too long: a comment says why and what to do, the status fails, and auto-merge is disabled. The comment is updated while
-other checks still fail. A person can put it
-back by enabling auto-merge again, while a bot can do so only with a new commit. Failed checks count only once the
-branch is up to date, because its target may have solved them. When the checks do not even start, the pull requests
-behind it can go on.
+other checks still fail. A person can put it back by enabling auto-merge again, while a bot can do so only with a new
+commit. The queue then hides the comment. Failed checks count only once the branch is up to date, because its target may
+have solved them. When the checks do not even start, the pull requests behind it can go on.
 
 A pull request waits for its review without a limit. While CodeRabbit is rate-limited or does not answer, the queue asks
 again and again, but not while a review runs. Meanwhile, only pull requests that need no review can go ahead. If it
@@ -325,6 +324,24 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
+COMMENTS = """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id body createdAt isMinimized author { __typename login } }
+      }
+    }
+  }
+}
+"""
+HIDE = """
+mutation($id: ID!) {
+  minimizeComment(input: { subjectId: $id, classifier: RESOLVED }) { minimizedComment { isMinimized } }
+}
+"""
+
 LABELED = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -540,6 +557,9 @@ class Repository(Protocol):
 
     def refresh(self, pr: PullRequest, now: datetime) -> None:
         """Bring the comment about a pull request that has left the queue up to date."""
+
+    def hide_old(self, pr: PullRequest) -> None:
+        """Hide the comments that say why a pull request had left the queue, now that it is back."""
 
 
 def latest(runs: Iterable[dict[str, Any]]) -> dict[Key, Check]:
@@ -1727,6 +1747,15 @@ class GitHub:
         if step and step.checks:
             self.replace_comment(found[-1], step.comment(BACK))
 
+    def hide_old(self, pr: PullRequest) -> None:
+        """Hide the comments that say why a pull request had left the queue, now that it is back."""
+        pages = self.query(COMMENTS, "-F", f"number={pr.number}")
+        for comment in (comment for page in pages for comment in page["pullRequest"]["comments"]["nodes"]):
+            # A newer one is about a pull request that could not be taken out completely, which the next run does.
+            old = pr.enabled is not None and datetime.fromisoformat(comment["createdAt"]) < pr.enabled
+            if old and not comment["isMinimized"] and is_own(comment, LEFT_COMMENT):
+                self.mutate(HIDE, id=comment["id"])
+
     def start_review(self, pr: PullRequest) -> None:
         """Start the review, unless it already runs."""
         review = pr.checks.get(REVIEW)
@@ -1895,17 +1924,19 @@ def advance(repository: Repository, branches: list[str], *, dry_run: bool, now: 
 
 
 def tidy(repository: Repository, prs: list[PullRequest], now: datetime) -> Result:
-    """Bring the comments about those that have left up to date, and ask about forks.
+    """Bring the comments about those that have left or are back up to date, and ask about forks.
 
     An error holds up nothing else. A comment needs another run then, because maybe no check is left to start one.
     """
     left = [pr for pr in prs if pr.step == LEFT and not pr.queued and not pr.waited(now, STEP_LIMIT)]
     tasks = [(f"#{pr.number}", functools.partial(repository.refresh, pr, now), FAILED) for pr in left]
+    back = [pr for pr in prs if pr.queued]
+    hiding = [(f"#{pr.number}", functools.partial(repository.hide_old, pr), FAILED) for pr in back]
     # The forks come after the queues, so that many of them do not hold these up. A failure is no reason for another run
     # soon, because it can come from the content of a fork.
     forks = [pr for pr in prs if pr.fork]
     asking = [(f"#{pr.number}", functools.partial(repository.ask_about, pr), Result(fine=False)) for pr in forks]
-    return perform([*tasks, *asking])
+    return perform([*tasks, *hiding, *asking])
 
 
 def perform(tasks: Iterable[tuple[str, Callable[[], None], Result]]) -> Result:
